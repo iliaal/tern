@@ -15,6 +15,8 @@ versions (`src/changelog.rs`).
 
 ### Fixed
 
+- Idle omp and agent chats could end at a bare shell prompt instead of going to sleep (Settings › Agents › Hibernate idle panes)
+
 #### Windows
 
 - A paste of a few kilobytes into a remote session, or just connecting, could freeze all its panes when AdGuard's SockFilter driver was on
