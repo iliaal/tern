@@ -489,6 +489,11 @@ pub(crate) fn transport(opts: &TlsOpts, bidi: u32, uni: u32) -> TransportConfig 
 	let mut mtu = MtuDiscoveryConfig::default();
 	mtu.upper_bound(opts.max_udp_payload);
 	config.mtu_discovery_config(Some(mtu));
+	// Filter drivers that take over QUIC flows (AdGuard's SockFilter) resend a
+	// batch as one datagram, without its segment size: the peer can't decrypt
+	// it, and one above the path's MTU never arrives, however often it is
+	// retransmitted, so the connection stalls until it times out.
+	config.enable_segmentation_offload(!cfg!(windows));
 	config.keep_alive_interval(Some(KEEP_ALIVE));
 	config.max_concurrent_multipath_paths(crate::direct::MAX_PATHS);
 	config.max_remote_nat_traversal_addresses(
