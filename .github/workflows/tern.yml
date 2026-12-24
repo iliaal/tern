@@ -20,128 +20,8 @@ env:
    FIRST_RUN: 51589317527
 
 jobs:
-   build:
-      name: Build ${{ matrix.target }} ${{ matrix.link }} ${{ matrix.copy }}
-      runs-on: ubuntu-24.04
-      timeout-minutes: 350
-      strategy:
-         fail-fast: false
-         matrix:
-            target: [linux-x86_64]
-            link: [no-pie]
-            copy: [a, b]
-      env:
-         TARGET: ${{ matrix.target }}
-      steps:
-         - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-           with:
-              persist-credentials: false
-
-         - name: Leave out the change
-           if: matrix.link == 'pie'
-           run: |
-              sed -i '/rustc-link-arg-bins=-no-pie/d' app/tern/build.rs
-              ! grep -n 'arg-bins=-no-pie' app/tern/build.rs
-
-         - name: Make room and swap
-           run: |
-              sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL
-              sudo fallocate -l 24G /swap-tern
-              sudo chmod 600 /swap-tern
-              sudo mkswap /swap-tern
-              sudo swapon /swap-tern
-
-         - name: Install the cross toolchain
-           if: matrix.target != 'linux-x86_64'
-           run: |
-              sudo apt-get update
-              sudo apt-get install -y --no-install-recommends clang-20 lld-20 llvm-20 cmake
-              echo /usr/lib/llvm-20/bin >>"$GITHUB_PATH"
-              rustup toolchain install
-
-         - name: Build and package
-           run: tools/build/package-tern.sh "$TARGET" "$VERSION" dist
-
-         - name: Describe the executable
-           run: |
-              tar -xzf "dist/Tern-$VERSION-$TARGET.tar.gz" -C "$RUNNER_TEMP"
-              readelf -hlW "$RUNNER_TEMP/tern/tern" | grep -E 'Type:|LOAD|interpreter'
-              readelf -dW "$RUNNER_TEMP/tern/tern" | grep -E 'NEEDED|RELA|FLAGS'
-              readelf -rW "$RUNNER_TEMP/tern/tern" | awk '/R_/ {print $3}' | sort | uniq -c
-              ls -l "$RUNNER_TEMP/tern/tern" dist
-
-         - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-           with:
-              name: ${{ matrix.target }}-${{ matrix.link }}
-              overwrite: true
-              path: dist/Tern-*
-              if-no-files-found: error
-              retention-days: 14
-              compression-level: 0
-
-   measure:
-      name: Measure ${{ matrix.target }}
-      runs-on: ${{ endsWith(matrix.target, 'arm64') && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
-      timeout-minutes: 40
-      strategy:
-         fail-fast: false
-         matrix:
-            target: [linux-arm64, linux-musl-x86_64, linux-musl-arm64]
-      env:
-         TARGET: ${{ matrix.target }}
-      steps:
-         - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-           with:
-              persist-credentials: false
-
-         - uses: actions/download-artifact@v5
-           with:
-              pattern: ${{ matrix.target }}-*
-              path: dl
-              run-id: ${{ env.FIRST_RUN }}
-              github-token: ${{ github.token }}
-
-         - uses: actions/download-artifact@v5
-           if: matrix.target == 'linux-x86_64'
-           with:
-              pattern: linux-x86_64-no-pie
-              path: dl
-
-         - name: Measure
-           run: |
-              cc -O2 -static -o "$RUNNER_TEMP/start-bench" .github/bench/bench.c
-              for link in pie no-pie; do
-                 mkdir -p "run/$link"
-                 tar -xzf "dl/$TARGET-$link/Tern-$VERSION-$TARGET.tar.gz" -C "run/$link" --strip-components=1
-              done
-              cat >run/measure.sh <<'EOF'
-              set -eu
-              cd /run-tern
-              for args in --version --help 'help dev' nosuchcmd; do
-                 for link in pie no-pie; do
-                    set +e; "./$link/tern" $args >"/tmp/$link" 2>&1; echo "$link $args: exit $?"; set -e
-                 done
-                 cmp /tmp/pie /tmp/no-pie && echo "same output: $args"
-              done
-              for round in 1 2 3; do ./bench 100 './pie/tern --version' './no-pie/tern --version' /bin/true; done
-              EOF
-              cp "$RUNNER_TEMP/start-bench" run/bench
-              case $TARGET in
-              *musl*) docker run --rm -v "$PWD/run:/run-tern" alpine:3.22 sh -c 'apk add -q libstdc++ libgcc && sh /run-tern/measure.sh' ;;
-              *)
-                 docker run --rm -v "$PWD/run:/run-tern" almalinux:8 sh /run-tern/measure.sh
-                 docker run --rm -v "$PWD/run:/run-tern" ubuntu:26.04 sh -c 'apt-get update -qq >/dev/null; apt-get install -y -qq libstdc++6 >/dev/null 2>&1; sh /run-tern/measure.sh'
-                 ;;
-              esac
-
-         - name: Open a window
-           if: "!contains(matrix.target, 'musl')"
-           run: bash tools/smoke/linux.sh x11 vulkan run/no-pie smoke-logs
-
    measure-x86_64:
       name: Measure ${{ matrix.target }}
-      needs: build
-      if: "!cancelled()"
       runs-on: ${{ endsWith(matrix.target, 'arm64') && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
       timeout-minutes: 40
       strategy:
@@ -157,16 +37,17 @@ jobs:
 
          - uses: actions/download-artifact@v5
            with:
-              pattern: ${{ matrix.target }}-*
-              path: dl
-              run-id: ${{ env.FIRST_RUN }}
+              name: linux-x86_64-pie
+              path: dl/linux-x86_64-pie
+              run-id: 51589317527
               github-token: ${{ github.token }}
 
          - uses: actions/download-artifact@v5
-           if: matrix.target == 'linux-x86_64'
            with:
-              pattern: linux-x86_64-no-pie
-              path: dl
+              name: linux-x86_64-no-pie
+              path: dl/linux-x86_64-no-pie
+              run-id: 51600453242
+              github-token: ${{ github.token }}
 
          - name: Measure
            run: |
@@ -190,7 +71,7 @@ jobs:
               case $TARGET in
               *musl*) docker run --rm -v "$PWD/run:/run-tern" alpine:3.22 sh -c 'apk add -q libstdc++ libgcc && sh /run-tern/measure.sh' ;;
               *)
-                 docker run --rm -v "$PWD/run:/run-tern" almalinux:8 sh /run-tern/measure.sh
+                 docker run --rm -v "$PWD/run:/run-tern" almalinux:8 sh -c 'dnf install -qy diffutils >/dev/null 2>&1; sh /run-tern/measure.sh'
                  docker run --rm -v "$PWD/run:/run-tern" ubuntu:26.04 sh -c 'apt-get update -qq >/dev/null; apt-get install -y -qq libstdc++6 >/dev/null 2>&1; sh /run-tern/measure.sh'
                  ;;
               esac
