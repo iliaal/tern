@@ -101,8 +101,8 @@
 # tern.dSYM/Contents/Resources/DWARF/tern (tern-tray.dSYM's tern-tray for
 # Tern Tray) and 0x100000000 (0 from 0.9.17 to 0.9.23, whose tern.dSYM is
 # libtern.dylib's, the image a report names), on Linux
-# tern/tern.debug and 0, on Windows tern/tern.exe (its .pdb beside it;
-# tern.com likewise) and 0x140000000.
+# tern/tern.debug and 0x200000 (0 up to 1.0.3), on Windows tern/tern.exe
+# (its .pdb beside it; tern.com likewise) and 0x140000000.
 #
 # Windows' own ConPTY (conhost) re-renders a program's output and drops the
 # APC strings Tern's surface protocol travels in; the ConPTY Windows Terminal

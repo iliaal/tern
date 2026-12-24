@@ -25,6 +25,11 @@
 //! a global link argument it reached dependencies' cdylibs too, where
 //! ld64.lld refuses it beside rustc's export list.
 //!
+//! On Linux `tern` links at a fixed address (`-no-pie`): placed anywhere
+//! else, the loader rewrites 25 MB of tables at every start, page by page,
+//! which takes most of a short command's time. The libraries, heap and stacks
+//! still load at random addresses; the executable's own code and tables don't.
+//!
 //! `cfg(cloud)` marks builds that offer Send to cloud: the `cloud` feature on
 //! a desktop target (neither wasm nor iOS).
 //!
@@ -48,6 +53,7 @@ fn main() {
 	protocol();
 	icon();
 	exports();
+	fixed_address();
 	stencil_cfg::emit();
 	cloud();
 	workplane();
@@ -80,6 +86,13 @@ fn exports() {
 	}
 	if env::var_os("TERN_NO_EXPORTS").is_some_and(|value| !value.is_empty() && value != "0") {
 		println!("cargo::rustc-link-arg-bins=-Wl,-no_exported_symbols");
+	}
+}
+
+/// Links `tern` at a fixed address on Linux (module docs); nothing elsewhere.
+fn fixed_address() {
+	if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+		println!("cargo::rustc-link-arg-bins=-no-pie");
 	}
 }
 

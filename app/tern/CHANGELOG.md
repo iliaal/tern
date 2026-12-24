@@ -25,6 +25,7 @@ versions (`src/changelog.rs`).
 - Scrolling a chat takes the GPU far less work under the composer and the Latest button, most of all in light themes
 - Chats, menus and Settings scroll with less GPU work on phones, most of all with Qualcomm Adreno graphics
 - Fast terminal output uses a fifth to a third less CPU, and output full of links almost 90% less
+- `tern` commands start several times faster on Linux
 - Text, emoji and blurred panels use less video memory, and long formatted text wraps to a new width faster
 
 ### Fixed
