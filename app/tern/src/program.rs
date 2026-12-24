@@ -281,28 +281,35 @@ impl Program {
 	/// whole sentences: a phone keyboard may suggest and correct words there.
 	///
 	/// By the program in front of it, which its daemon names
-	/// ([`Pane::front_program`]), so one a script or an alias started counts
-	/// too; until the daemon answered, by the command that runs. Titles and
-	/// arguments mention agents where keys are commands (`vim CLAUDE.md`).
-	/// Elsewhere (an agent inside tmux or ssh) only a status report tells.
+	/// ([`Pane::front_program`]): an alias or a script that `exec`s the agent
+	/// counts, a script that waits for it stays in front itself. A status
+	/// report tells only where that names nothing: before the daemon
+	/// answered, when the command that runs tells too, and for a program Tern
+	/// doesn't know or one that shows another machine's or session's (ssh,
+	/// tmux). A report stays while the agent's editor or another program is
+	/// in front. Titles and arguments mention agents where keys are commands
+	/// (`vim CLAUDE.md`).
 	pub fn prompts_in_prose(pane: &Pane) -> bool {
 		if pane.term.is_none() || pane.rests() {
 			return false;
 		}
-		let reported = pane
-			.status_app()
-			.is_some_and(|app| Self::named(&app.to_lowercase()).is_agent());
-		reported
-			|| pane.front_program().map_or_else(
-				|| {
-					pane
+		let reported = || {
+			pane
+				.status_app()
+				.is_some_and(|app| Self::named(&app.to_lowercase()).is_agent())
+		};
+		match pane.front_program() {
+			Some(Self::Ssh | Self::Tmux | Self::Other) => reported(),
+			Some(front) => front.is_agent(),
+			None => {
+				reported()
+					|| pane
 						.commands
 						.running
 						.as_ref()
 						.is_some_and(|r| Self::runs_agent(&r.line))
-				},
-				Self::is_agent,
-			)
+			},
+		}
 	}
 
 	/// The program a terminal's foreground process runs: the process by its
@@ -313,13 +320,15 @@ impl Program {
 	pub fn of_front(name: &str, argv: &[String]) -> Self {
 		let of = |word: &str| Self::named(&base(word).to_lowercase());
 		let known = |p: &Self| *p != Self::Other;
-		let own = Some(of(name))
-			.filter(known)
-			.or_else(|| argv.first().map(|arg| of(arg)).filter(known))
-			.unwrap_or(Self::Other);
-		if !matches!(own, Self::Node | Self::Bun | Self::Deno | Self::Python) {
+		let runtime = |p: &Self| matches!(p, Self::Node | Self::Bun | Self::Deno | Self::Python);
+		let own =
+			[Some(name), argv.first().map(String::as_str)].map(|word| word.map_or(Self::Other, of));
+		if let Some(own) = own.into_iter().find(|p| known(p) && !runtime(p)) {
 			return own;
 		}
+		let Some(own) = own.into_iter().find(runtime) else {
+			return Self::Other;
+		};
 		argv
 			.iter()
 			.skip(1)
@@ -920,8 +929,13 @@ mod tests {
 			Program::Gemini
 		);
 		assert_eq!(front("python3", &["python3", "-m", "aider"]), Program::Agent);
+		assert_eq!(front("node", &["claude"]), Program::Claude, "a runtime under the agent's name");
+		assert_eq!(
+			front("node", &["/home/me/.local/bin/cursor-agent", "/opt/x/index.js"]),
+			Program::CursorAgent
+		);
 		for (name, argv) in [
-			("seldon", &["/bin/bash", "/home/me/bin/seldon", "claude"][..]),
+			("work", &["/bin/bash", "/home/me/bin/work", "claude"][..]),
 			("bash", &["-bash"]),
 			("vim", &["vim", "CLAUDE.md"]),
 			("grep", &["grep", "-r", "x", "claude"]),

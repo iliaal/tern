@@ -16,6 +16,8 @@
 //! [`Settings::secure_keyboard_entry`]: crate::settings::Settings::secure_keyboard_entry
 //! [`Settings::secure_input_indication`]: crate::settings::Settings::secure_input_indication
 
+#[cfg(target_os = "android")]
+use stencil_platform::android::keyboard_visible;
 use stencil_term::Terminal;
 use stencil_ui::{Event, NodeId};
 
@@ -64,20 +66,37 @@ pub fn open_settings(app: &mut Tern, _: &mut Event) {
 #[derive(Default)]
 pub struct Secure {
 	/// The app menu's Secure Keyboard Entry item was last built checked.
-	menu:  bool,
+	menu:   bool,
 	/// When the focused pane's daemon is next asked what runs in front
 	/// ([`Session::follow_front`](crate::session::Session::follow_front)).
-	front: Option<f64>,
+	front:  Option<f64>,
+	/// The software keyboard was up at the last [`sync`].
+	typing: bool,
 }
 
-/// Keeps up with the program in front of the focused pane, asking again when
-/// a change of its screen has to wait for that.
+/// Whether the software keyboard that suggests words to agents
+/// ([`Settings::agent_suggestions`](crate::settings::Settings::agent_suggestions))
+/// is up: only Android's does.
+#[cfg(not(target_os = "android"))]
+const fn keyboard_visible() -> bool {
+	false
+}
+
+/// Keeps up with the program in front of the focused pane while the software
+/// keyboard is up: asks as it opens, and again when a change of the pane's
+/// screen has to wait for that.
 fn follow_front(app: &mut Tern) {
+	let up = keyboard_visible();
+	let opened = up && !app.secure.typing;
+	app.secure.typing = up;
+	if !up {
+		return;
+	}
 	let now = app.ui.now;
 	let Some(due) = app
 		.session
 		.focus_id()
-		.and_then(|id| app.session.follow_front(id, now))
+		.and_then(|id| app.session.follow_front(id, now, opened))
 	else {
 		return;
 	};

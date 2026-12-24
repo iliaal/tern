@@ -13,6 +13,18 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Added
+
+#### iOS & Android
+
+- Android: the keyboard can suggest, correct and swipe words to Claude Code and other agents in terminals (Settings › Keyboard › Suggestions for agents in terminals)
+
+### Fixed
+
+#### iOS & Android
+
+- Android: a key tapped on the key row while the keyboard was composing a word was lost
+
 ## 1.0.4
 
 ### Added
@@ -26,10 +38,6 @@ versions (`src/changelog.rs`).
 #### Plugins
 
 - Text in native UI can be struck through in its own color with the `strike` style
-
-#### iOS & Android
-
-- Android: the keyboard can suggest, correct and swipe words to Claude Code and other agents in terminals (Settings › Keyboard › Suggestions for agents in terminals)
 
 ### Changed
 

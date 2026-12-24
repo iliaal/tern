@@ -331,7 +331,7 @@ fn an_agent_started_by_a_script_takes_prose_until_it_ends() {
 		loop {
 			s.poll();
 			now += 1.0e6;
-			s.follow_front(id, now);
+			s.follow_front(id, now, false);
 			let pane = s.pane(id).expect("the pane");
 			if pane.front_program().is_some() && Program::prompts_in_prose(pane) == prose {
 				return;
@@ -349,6 +349,47 @@ fn an_agent_started_by_a_script_takes_prose_until_it_ends() {
 	reads(&mut s, true);
 	types(&mut s, b"\r");
 	reads(&mut s, false);
+}
+
+/// A question waits its turn while the screen only changes, but not when a
+/// program takes the alternate screen or the keyboard opens.
+#[test]
+fn the_program_in_front_is_asked_again_at_once_for_an_editor_or_the_keyboard() {
+	use stencil_term::{Inbox, Screen, Terminal};
+
+	use crate::session::tests::Played;
+
+	let dir = tempfile::tempdir().expect("tmp");
+	let mut s = attached(dir.path());
+	s.set_wake(stencil_thread::Wake::Noop);
+	let id = s.focus_id().expect("the first tab has a pane");
+	let shows = |s: &mut Session, outputs: &[&str]| {
+		let mut screen = Screen::new(80, 24);
+		for output in outputs {
+			screen.feed(output.as_bytes());
+		}
+		s.pane_mut(id).expect("the pane").term =
+			Some(Terminal::remote(screen, Played, &Inbox::new()));
+	};
+	let asks = |s: &mut Session, afresh: bool| {
+		let due = s.follow_front(id, 1.0, afresh);
+		let asked = s
+			.pane_mut(id)
+			.expect("the pane")
+			.front
+			.answer
+			.take()
+			.is_some();
+		(asked, due.is_some())
+	};
+	shows(&mut s, &["agent"]);
+	assert_eq!(asks(&mut s, false), (true, false));
+	assert_eq!(asks(&mut s, false), (false, false), "nothing changed");
+	assert_eq!(asks(&mut s, true), (true, false), "the keyboard opened");
+	shows(&mut s, &["agent", "more"]);
+	assert_eq!(asks(&mut s, false), (false, true), "output waits");
+	shows(&mut s, &["agent", "more", "\x1b[?1049h"]);
+	assert_eq!(asks(&mut s, false), (true, false), "an editor opened");
 }
 
 #[test]
