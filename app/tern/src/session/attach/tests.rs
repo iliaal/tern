@@ -303,6 +303,54 @@ fn a_mirrored_browser_block_follows_sends_not_where_the_other_page_went() {
 	assert_eq!(page(&s), followed, "an older send never wins");
 }
 
+/// The daemon names the program in front of a pane, so an agent a script
+/// started takes prose while it runs, and the shell before and after it
+/// keys.
+#[cfg(unix)]
+#[test]
+fn an_agent_started_by_a_script_takes_prose_until_it_ends() {
+	use std::{os::unix::fs::PermissionsExt, time::Duration};
+
+	use crate::program::Program;
+
+	let dir = tempfile::tempdir().expect("tmp");
+	let script = |name: &str, body: &str| {
+		let path = dir.path().join(name);
+		std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("script");
+		std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("mode");
+	};
+	script("claude", "echo agent; read line");
+	script("work", "exec ./claude");
+	let mut s = attached(dir.path());
+	s.set_wake(stencil_thread::Wake::Noop);
+	let id = s.focus_id().expect("the first tab has a pane");
+	// Every question may go at once: document time runs far ahead.
+	let mut now = 0.0;
+	let mut reads = |s: &mut Session, prose: bool| {
+		let deadline = std::time::Instant::now() + Duration::from_secs(10);
+		loop {
+			s.poll();
+			now += 1.0e6;
+			s.follow_front(id, now);
+			let pane = s.pane(id).expect("the pane");
+			if pane.front_program().is_some() && Program::prompts_in_prose(pane) == prose {
+				return;
+			}
+			assert!(std::time::Instant::now() < deadline, "prose: {:?}", pane.front_program());
+			thread::sleep(Duration::from_millis(5));
+		}
+	};
+	let types = |s: &mut Session, text: &[u8]| {
+		let pane = s.pane_mut(id).expect("the pane");
+		pane.term.as_mut().expect("its terminal").write(text);
+	};
+	reads(&mut s, false);
+	types(&mut s, b"cd . && ./work\r");
+	reads(&mut s, true);
+	types(&mut s, b"\r");
+	reads(&mut s, false);
+}
+
 #[test]
 fn adopting_keeps_session_keys_and_keys_older_sessions() {
 	let dir = tempfile::tempdir().expect("tmp");

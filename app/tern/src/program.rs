@@ -277,6 +277,85 @@ impl Program {
 		matches!(self, Self::Omp | Self::Hermes)
 	}
 
+	/// Whether pane `pane`'s terminal runs a coding agent, whose prompt takes
+	/// whole sentences: a phone keyboard may suggest and correct words there.
+	///
+	/// By the program in front of it, which its daemon names
+	/// ([`Pane::front_program`]), so one a script or an alias started counts
+	/// too; until the daemon answered, by the command that runs. Titles and
+	/// arguments mention agents where keys are commands (`vim CLAUDE.md`).
+	/// Elsewhere (an agent inside tmux or ssh) only a status report tells.
+	pub fn prompts_in_prose(pane: &Pane) -> bool {
+		if pane.term.is_none() || pane.rests() {
+			return false;
+		}
+		let reported = pane
+			.status_app()
+			.is_some_and(|app| Self::named(&app.to_lowercase()).is_agent());
+		reported
+			|| pane.front_program().map_or_else(
+				|| {
+					pane
+						.commands
+						.running
+						.as_ref()
+						.is_some_and(|r| Self::runs_agent(&r.line))
+				},
+				Self::is_agent,
+			)
+	}
+
+	/// The program a terminal's foreground process runs: the process by its
+	/// own name (a script goes by its file's) or the one it gave itself, else
+	/// the script its runtime runs (`node …/bin/gemini`). Unlike
+	/// [`Program::of_process`] no other argument counts: `grep -r x claude`
+	/// is no agent.
+	pub fn of_front(name: &str, argv: &[String]) -> Self {
+		let of = |word: &str| Self::named(&base(word).to_lowercase());
+		let known = |p: &Self| *p != Self::Other;
+		let own = Some(of(name))
+			.filter(known)
+			.or_else(|| argv.first().map(|arg| of(arg)).filter(known))
+			.unwrap_or(Self::Other);
+		if !matches!(own, Self::Node | Self::Bun | Self::Deno | Self::Python) {
+			return own;
+		}
+		argv
+			.iter()
+			.skip(1)
+			.find(|arg| !arg.starts_with('-'))
+			.map(|script| {
+				let script = base(script);
+				of(script.split('.').next().unwrap_or(script))
+			})
+			.filter(known)
+			.unwrap_or(own)
+	}
+
+	/// Whether command line `line`'s own command is a coding agent's CLI.
+	fn runs_agent(line: &str) -> bool {
+		let words = words(line);
+		display_command(words.iter().map(String::as_str))
+			.is_some_and(|name| Self::named(&base(name).to_lowercase()).is_agent())
+	}
+
+	/// A coding agent.
+	const fn is_agent(self) -> bool {
+		matches!(
+			self,
+			Self::Claude
+				| Self::Codex
+				| Self::Omp
+				| Self::Hermes
+				| Self::Gemini
+				| Self::Copilot
+				| Self::CursorAgent
+				| Self::Opencode
+				| Self::Antigravity
+				| Self::Agent
+		)
+	}
+
 	/// Its full-color app icon (`tile-*`): an app's own, else its family's;
 	/// anything else the generic executable's.
 	pub const fn icon(self) -> Icon {
@@ -809,6 +888,48 @@ mod tests {
 		assert!(!Program::launches_chat("omp commit"), "a subcommand");
 		assert!(!Program::launches_chat("claude"), "no surface to wait for");
 		assert!(!Program::launches_chat(""));
+	}
+
+	/// Suggestions hold words back, which only an agent's prompt can take:
+	/// a file named after one is still edited with keys.
+	#[test]
+	fn only_an_agents_own_command_takes_prose() {
+		for line in ["claude", "claude --resume", "FOO=1 ~/.local/bin/claude -c", "codex", "aider"] {
+			assert!(Program::runs_agent(line), "{line}");
+		}
+		for line in
+			["vim CLAUDE.md", "less codex.log", "ssh claude-box", "tmux", "zsh", "sudo -s", ""]
+		{
+			assert!(!Program::runs_agent(line), "{line}");
+		}
+	}
+
+	/// The process in front names the agent whoever started it, and a file
+	/// or folder named after one is no agent.
+	#[test]
+	fn the_process_in_front_is_named_by_itself_or_its_script() {
+		let front = |name: &str, argv: &[&str]| {
+			let argv: Vec<String> = argv.iter().map(|&arg| arg.to_owned()).collect();
+			Program::of_front(name, &argv)
+		};
+		assert_eq!(front("claude", &["claude", "--resume", "1"]), Program::Claude);
+		assert_eq!(front("2.1.353", &["claude"]), Program::Claude, "a versioned executable");
+		assert_eq!(front("codex.exe", &[]), Program::Codex, "Windows tells only the name");
+		assert_eq!(
+			front("node", &["node", "--no-warnings", "/usr/bin/gemini", "vim"]),
+			Program::Gemini
+		);
+		assert_eq!(front("python3", &["python3", "-m", "aider"]), Program::Agent);
+		for (name, argv) in [
+			("seldon", &["/bin/bash", "/home/me/bin/seldon", "claude"][..]),
+			("bash", &["-bash"]),
+			("vim", &["vim", "CLAUDE.md"]),
+			("grep", &["grep", "-r", "x", "claude"]),
+			("node", &["node", "server.js", "claude"]),
+			("ssh", &["ssh", "claude"]),
+		] {
+			assert!(!front(name, argv).is_agent(), "{argv:?}");
+		}
 	}
 
 	#[test]

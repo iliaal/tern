@@ -4536,6 +4536,7 @@ mod arrangement;
 mod bundled;
 #[cfg(desktop)]
 mod fastforward;
+mod front;
 mod looks;
 mod outbox;
 mod pane;

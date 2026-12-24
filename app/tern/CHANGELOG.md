@@ -19,6 +19,10 @@ versions (`src/changelog.rs`).
 
 - Text in native UI can be struck through in its own color with the `strike` style
 
+#### iOS & Android
+
+- Android: the keyboard can suggest, correct and swipe words to Claude Code and other agents in terminals (Settings › Keyboard › Suggestions for agents in terminals)
+
 ### Changed
 
 - Tables in chats have padded cells and give long text a readable width: short columns wrap to two lines first, then the table scrolls sideways
