@@ -635,6 +635,36 @@ public final class ImeReplayTest {
         check("a deletion of unknown text is a Backspace there", k, "Sa");
     }
 
+    /**
+     * AnySoftKeyboard typing "the to " fast where the program reads prose: the late
+     * report of the space's cursor makes it finish the "t" already typed, and once it
+     * hears of the word it takes that up again, at the cursor the extracted text names
+     * (0 without one). The word replaces the letters typed, it doesn't follow them.
+     */
+    private static void anySoftKeyboardResumesWord() {
+        start(false, "");
+        Keyboard k = new Keyboard("anysoftkeyboard");
+        compose(k, "the");
+        k.call(() -> k.ic().commitText("the", 1));
+        k.call(() -> k.ic().commitText(" ", 1));
+        compose(k, "t");
+        k.call(() -> k.ic().finishComposingText());
+        k.batch(() -> {
+            k.ic().finishComposingText();
+            ExtractedText read = k.ic().getExtractedText(new ExtractedTextRequest(), 0);
+            int cursor = read == null ? 0 : read.startOffset + read.selectionEnd;
+            k.ic().setComposingRegion(cursor - 1, cursor);
+        });
+        k.call(() -> k.ic().setComposingText("to", 1));
+        k.call(() -> k.ic().commitText("to", 1));
+        k.call(() -> k.ic().commitText(" ", 1));
+        check("a word taken up again replaces its first letters", k, "the to ");
+        String read = k.ic().getExtractedText(new ExtractedTextRequest(), 0).text.toString();
+        if (!read.equals(" the to  ")) {
+            throw new AssertionError("anysoftkeyboard: reads '" + read + "'");
+        }
+    }
+
     /** Terminal and secret inputs where passwords open Xiaomi's Secure Keyboard, or not. */
     private static void inputModes(boolean secureKeyboard) {
         String system = secureKeyboard ? " (secure keyboard)" : "";
@@ -778,6 +808,7 @@ public final class ImeReplayTest {
                 () -> {
                     if (prose) {
                         gboardTidiesSpaces();
+                        anySoftKeyboardResumesWord();
                     }
                 },
             };

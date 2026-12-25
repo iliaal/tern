@@ -2122,6 +2122,30 @@ public final class StencilActivity extends NativeActivity {
                     base + a - before.length());
         }
 
+        // AnySoftKeyboard asks this for the cursor's offset when it takes up a word
+        // again. Told nothing it took 0, marked no text and composed the whole word
+        // after the letters already typed: "tto".
+        @Override
+        public ExtractedText getExtractedText(ExtractedTextRequest request, int flags) {
+            if (!isActive() || !sentences) {
+                return null;
+            }
+            int a = Math.min(Selection.getSelectionStart(composing),
+                    Selection.getSelectionEnd(composing));
+            int b = Math.max(Selection.getSelectionStart(composing),
+                    Selection.getSelectionEnd(composing));
+            int all = COMMITTED_TAIL + composing.length() + 1;
+            String before = textBefore(all);
+            ExtractedText extracted = new ExtractedText();
+            extracted.text = before + composing.subSequence(a, b) + textAfter(all);
+            extracted.startOffset = base + a - before.length();
+            extracted.partialStartOffset = -1;
+            extracted.partialEndOffset = -1;
+            extracted.selectionStart = before.length();
+            extracted.selectionEnd = before.length() + b - a;
+            return extracted;
+        }
+
         @Override
         public TextSnapshot takeSnapshot() {
             // The base snapshot's text comes from getSurroundingText; only its
