@@ -577,7 +577,7 @@ fn input_method(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsMode
 			prefs,
 			model,
 			sec,
-			&stencil_i18n::tr!("prefs.keyboard.suggestions_for_agents"),
+			&stencil_i18n::tr!("prefs.keyboard.your_keyboards_autocorrect_in_agent_prompts"),
 			&stencil_i18n::tr!("prefs.keyboard.the_keyboard_suggests_words_to_agents"),
 			|s| s.agent_suggestions,
 			|s, v| s.agent_suggestions = v,
