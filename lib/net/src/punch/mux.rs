@@ -8,8 +8,8 @@
 //! (GRO-coalesced datagrams one by one). Datagrams for a relayed peer's
 //! synthetic address ([`is_relayed`]) go to the relay link, one per GSO
 //! segment; those for a peer with a sidecar ([`UdpHandle::attach_sidecar`])
-//! go out that socket; everything else goes out the UDP socket as noq's own
-//! Tokio socket sends it (GSO and GRO kept). Relayed datagrams come up with
+//! go out that socket; everything else goes out the UDP socket, one send
+//! per segment on Windows, GSO elsewhere. Relayed datagrams come up with
 //! their peer's synthetic address, a sidecar's with its peer's. Errors other
 //! than a full socket buffer are logged and the datagram dropped, as noq's
 //! own socket does: an error returned to noq would end the connection.
@@ -761,7 +761,11 @@ impl UdpSender for MuxSender {
 			relay.send(transmit.destination, transmit.contents, transmit.segment_size);
 			return Poll::Ready(Ok(()));
 		}
-		if let Some(sidecar) = this.sidecars.find(transmit.destination) {
+		// Finish a partial UDP batch on its original route. A sidecar
+		// attached while it waited would restart it from the first byte.
+		if sent == 0
+			&& let Some(sidecar) = this.sidecars.find(transmit.destination)
+		{
 			let now = this.sidecars.millis(Instant::now());
 			sidecar.last_active.store(now, Ordering::Relaxed);
 			loop {
