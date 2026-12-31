@@ -16,10 +16,11 @@
 //! A remote terminal may parse in the background instead
 //! ([`Terminal::parse_in_background`]): output pushed to its [`Inbox`]
 //! wakes a [`Job`] that parses between the owner's turns. Its dedicated
-//! worker sleeps between batches and retires after a quiet interval; a
+//! worker sleeps between batches and retires when the pane stays drained; a
 //! flooded pane neither queues work ahead of another nor holds a general
-//! pool thread. While the owner holds the lease the job parks, and the release
-//! resumes it; an owner asking for the screen while the job parses sleeps
+//! pool thread. While the owner holds the lease the worker parks without
+//! retiring, so release can wake it without starting a thread. An owner
+//! asking for the screen while the job parses sleeps
 //! until the chunk in hand is parsed ([`Job::hand_over`]). Whole turns stand
 //! in place of per-draw locks, so the screen keeps its plain references.
 //!
@@ -92,11 +93,45 @@ pub(super) struct Parsed {
 	/// Items arriving inside one raw escape/UTF-8 token. Its continuation
 	/// precedes these, but the next raw token does not.
 	after_token:        Vec<Output>,
-	/// A large TSP frame was taken off-lock by the background worker and has
-	/// not been applied yet; keeps `backlogged()`/`exit_pending()` true until
-	/// it lands.
+	/// Surface work taken off-lock has not been applied yet; keeps
+	/// `backlogged()`/`exit_pending()` true until it lands.
 	#[cfg(native)]
 	deferred_in_flight: bool,
+}
+
+enum ParseTarget<'a> {
+	Owner(Option<&'a mut Tee>),
+	#[cfg(native)]
+	Worker,
+}
+
+impl ParseTarget<'_> {
+	fn feed(&mut self, screen: &mut Screen, bytes: &[u8]) -> usize {
+		match self {
+			Self::Owner(tee) => {
+				feed(screen, Feed::Borrowed(bytes), tee.as_deref_mut());
+				bytes.len()
+			},
+			#[cfg(native)]
+			Self::Worker => screen.feed_yielding(bytes),
+		}
+	}
+
+	fn frame(&mut self, screen: &mut Screen, frame: &crate::surface::Frame) {
+		match self {
+			Self::Owner(tee) => {
+				if screen.apply_surface_frame(frame)
+					&& let Some(tee) = tee
+				{
+					tee_surface_frame(tee, frame);
+				}
+			},
+			#[cfg(native)]
+			Self::Worker => {
+				screen.defer_surface_work(|screen| screen.apply_surface_frame(frame));
+			},
+		}
+	}
 }
 
 impl Parsed {
@@ -131,16 +166,13 @@ impl Parsed {
 	}
 
 	/// Parses in order, returning whether the screen changed and any credit
-	/// reached after processing the preceding output and assets. When
-	/// `defer_frames` is true (background worker without a mirror tee),
-	/// pauses right after any completed large TSP `f` APC so the caller can
-	/// decode JSON and pre-build nodes off the screen lock.
+	/// reached after processing the preceding output and assets. The worker
+	/// pauses when a message needs work off the lock.
 	fn parse(
 		&mut self,
 		chunk: usize,
 		mut stop: impl FnMut() -> bool,
-		mut tee: Option<&mut Tee>,
-		defer_frames: bool,
+		mut target: ParseTarget<'_>,
 	) -> (bool, u64) {
 		let _span = tracing::trace_span!("pty_parse").entered();
 		let mut changed = false;
@@ -154,11 +186,7 @@ impl Parsed {
 						len = self.screen.continuation_len(&bytes[..len]);
 					}
 					if len != 0 {
-						if defer_frames && tee.is_none() {
-							len = self.screen.feed_yielding(&bytes[..len]);
-						} else {
-							feed(&mut self.screen, Feed::Borrowed(&bytes[..len]), tee.as_deref_mut());
-						}
+						len = target.feed(&mut self.screen, &bytes[..len]);
 						changed = true;
 					}
 					if len < bytes.len() {
@@ -178,9 +206,6 @@ impl Parsed {
 							self.backlog.push_front(item);
 						}
 					}
-					if self.screen.has_deferred_frame() {
-						break;
-					}
 				},
 				_ => match self.backlog.pop_front() {
 					Some(item) if !self.after_token.is_empty() => self.after_token.push(item),
@@ -188,11 +213,7 @@ impl Parsed {
 						if self.screen.mid_sequence() {
 							self.after_token.push(Output::SurfaceFrame(frame));
 						} else {
-							if self.screen.apply_surface_frame(&frame)
-								&& let Some(tee) = tee.as_deref_mut()
-							{
-								tee_surface_frame(tee, &frame);
-							}
+							target.frame(&mut self.screen, &frame);
 							changed = true;
 						}
 					},
@@ -205,6 +226,10 @@ impl Parsed {
 					},
 					_ => unreachable!("byte chunks are handled above"),
 				},
+			}
+			#[cfg(native)]
+			if self.screen.has_deferred_surface() {
+				break;
 			}
 			if stop() {
 				break;
@@ -324,14 +349,10 @@ impl Lease {
 			&& self.held.get().is_none()
 		{
 			if !job.summary_changed.load(Ordering::Acquire) {
-				return read(
-					self
-						.known
-						.with_strings(self.known.app.as_deref(), self.known.live_title.as_deref()),
-				);
+				return read(self.known.borrowed());
 			}
 			let summary = job.summary.lock().clone();
-			return read(summary.with_strings(summary.app.as_deref(), summary.live_title.as_deref()));
+			return read(summary.borrowed());
 		}
 		read(ScreenSummary::of(self.screen()))
 	}
@@ -480,7 +501,8 @@ impl Lease {
 		let state = self.get_mut();
 		state.take(inbox);
 		let deadline = Instant::now() + PARSE_BUDGET;
-		let (changed, consumed) = state.parse(PARSE_CHUNK, || Instant::now() >= deadline, tee, false);
+		let (changed, consumed) =
+			state.parse(PARSE_CHUNK, || Instant::now() >= deadline, ParseTarget::Owner(tee));
 		let drained = !state.backlogged() && !inbox.pending();
 		inbox.note_consumed(consumed, drained);
 		changed
@@ -638,14 +660,6 @@ enum Worker {
 /// while [`Lease::backlogged`] says so, and once it ends. Waking it for
 /// every slice parsed would only have it take the state from the job
 /// more often than it draws.
-/// A large TSP `f` frame prepared off-lock, waiting for the screen lock.
-#[cfg(native)]
-struct PendingPrepared {
-	frame:      crate::screen::PreparedSurfaceFrame,
-	credit:     u64,
-	generation: u64,
-}
-
 #[cfg(native)]
 pub(super) struct Job {
 	/// The state the owner leases.
@@ -678,6 +692,14 @@ pub(super) struct Job {
 	wake:            Wake,
 }
 
+/// Completed off-lock work whose result and credit still have to land.
+#[cfg(native)]
+struct PendingPrepared {
+	surface:    crate::screen::PreparedSurface,
+	credit:     u64,
+	generation: u64,
+}
+
 #[cfg(native)]
 impl Job {
 	/// Output arrived: starts the job, unless it runs already (it takes the
@@ -694,15 +716,18 @@ impl Job {
 		}
 	}
 
-	/// The owner's turn ended: a parked job parses on.
-	fn resume(self: &Arc<Self>) {
+	/// The owner's turn ended: wake the worker parked on its lease.
+	fn resume(&self) {
 		if self
 			.phase
 			.compare_exchange(PARKED, RUNNING, Ordering::SeqCst, Ordering::SeqCst)
 			.is_ok()
 		{
 			tracing::trace!("pty job resumed");
-			self.schedule();
+			// Serialize the notification with the worker checking the phase
+			// and going to sleep.
+			let _worker = self.worker.lock();
+			self.ready.notify_one();
 		}
 	}
 
@@ -712,7 +737,8 @@ impl Job {
 		match *worker {
 			Worker::Absent => {
 				let job = Arc::clone(self);
-				match Builder::new("term-mirror-parser", Qos::User).spawn(move || job.run()) {
+				match Builder::new("term-mirror-parser", Qos::User).spawn(move || job.run(WORKER_IDLE))
+				{
 					Ok(_) => *worker = Worker::Live,
 					Err(error) => {
 						*worker = Worker::Closed;
@@ -736,10 +762,10 @@ impl Job {
 		self.wake.wake();
 	}
 
-	/// Runs ready slices, sleeps during a lull, and gives the thread back
-	/// after sustained silence. A kick/resume publishes RUNNING before
-	/// taking `worker`: either this sees work or it is woken/started again.
-	fn run(&self) {
+	/// Runs ready slices and retires only after the pane has drained.
+	/// A kick/resume publishes RUNNING before taking `worker`: either this
+	/// sees work or it is woken/started again.
+	fn run(&self, idle: Duration) {
 		let mut pending: Option<PendingPrepared> = None;
 		let mut worker = self.worker.lock();
 		loop {
@@ -759,14 +785,16 @@ impl Job {
 				continue;
 			}
 
-			// A brief refill gap still belongs to the burst. Once it's over
-			// (or we've handed the screen to the owner), retain just the warm
-			// thread for a while, with no outstanding credit or screen lock.
-			let delay = if phase == SETTLING {
-				DRAIN_GRACE
-			} else {
-				WORKER_IDLE
-			};
+			if phase == PARKED {
+				// Pending work is not silence. Keep the worker until the
+				// owner releases the screen or closes the pane.
+				self.ready.wait(&mut worker);
+				continue;
+			}
+
+			// A brief refill gap still belongs to the burst. After it, keep
+			// the thread warm for a while with no credit or screen lock.
+			let delay = if phase == SETTLING { DRAIN_GRACE } else { idle };
 			let quiet = self.ready.wait_while_for(
 				&mut worker,
 				|w| *w == Worker::Live && self.phase.load(Ordering::Acquire) == phase,
@@ -775,8 +803,8 @@ impl Job {
 			if !quiet.timed_out() || *worker == Worker::Closed {
 				continue;
 			}
-			if phase != SETTLING {
-				if pending.is_none() && self.phase.load(Ordering::Acquire) == phase {
+			if phase == IDLE {
+				if self.phase.load(Ordering::Acquire) == IDLE {
 					*worker = Worker::Absent;
 					return;
 				}
@@ -800,60 +828,28 @@ impl Job {
 	fn publish(&self, state: &mut Parsed) {
 		let summary = ScreenSummary::of(&state.screen);
 		let previous = &state.published;
-		if summary == previous.with_strings(previous.app.as_deref(), previous.live_title.as_deref()) {
+		if summary == previous.borrowed() {
 			return;
 		}
-		let app = if summary.app == previous.app.as_deref() {
-			previous.app.clone()
-		} else {
-			summary.app.map(Arc::from)
-		};
-		let live_title = if summary.live_title == previous.live_title.as_deref() {
-			previous.live_title.clone()
-		} else {
-			summary.live_title.map(Arc::from)
-		};
-		state.published = summary.with_strings(app, live_title);
+		fn shared(value: Option<&str>, previous: &Option<Arc<str>>) -> Option<Arc<str>> {
+			if value == previous.as_deref() {
+				previous.clone()
+			} else {
+				value.map(Arc::from)
+			}
+		}
+		state.published = summary.with_strings(
+			shared(summary.app, &previous.app),
+			shared(summary.live_title, &previous.live_title),
+			shared(summary.status_app, &previous.status_app),
+		);
 		self.summary.lock().clone_from(&state.published);
 		self.summary_changed.store(true, Ordering::Release);
 	}
 
-	/// Applies a finished [`PendingPrepared`] frame while holding `state`,
-	/// then releases `state`, returns credit, wakes the owner, and settles if
-	/// the queue is empty.
-	fn finish_prepared(
-		&self,
-		mut state: parking_lot::MutexGuard<'_, Parsed>,
-		ready: PendingPrepared,
-	) {
-		state.deferred_in_flight = false;
-		state.advance_surface_clock();
-		let stale = if state.screen.surface_generation() == ready.generation {
-			state.screen.apply_prepared_frame(ready.frame);
-			None
-		} else {
-			Some(ready.frame)
-		};
-		self.publish(&mut state);
-		self.fresh.store(true, Ordering::Release);
-		let more = state.backlogged();
-		drop(state);
-		self.let_go();
-		drop(stale);
-		self.inbox.note_consumed(ready.credit, false);
-		self.tell();
-		if !more {
-			let queue = self.inbox.queue.lock();
-			if queue.is_empty() {
-				self.phase.store(SETTLING, Ordering::SeqCst);
-			}
-		}
-	}
-
-	/// Parses one bounded slice, yielding to an owner after the chunk in
-	/// hand and checking for terminal teardown between slices. Large TSP
-	/// frames are decoded and pre-built off `self.state` so the owner never
-	/// stalls behind JSON parsing or node construction.
+	/// Parses one bounded slice, releasing the screen for large frame
+	/// preparation and cache reads, and checking for teardown before applying
+	/// their results on the next slice.
 	fn slice(&self, pending: &mut Option<PendingPrepared>) {
 		let state = if self.waits.load(Ordering::Acquire) {
 			None
@@ -864,50 +860,44 @@ impl Job {
 			self.park();
 			return;
 		};
-		if let Some(ready) = pending.take() {
-			self.finish_prepared(state, ready);
-			return;
-		}
-		state.take(&self.inbox);
 		state.advance_surface_clock();
-		let deadline = Instant::now() + JOB_SLICE;
-		let stop = || self.waits.load(Ordering::Relaxed) || Instant::now() >= deadline;
-		let (parsed, consumed) = state.parse(JOB_CHUNK, stop, None, true);
-		if let Some(deferred) = state.screen.take_deferred_frame() {
-			state.deferred_in_flight = true;
-			let generation = state.screen.surface_generation();
-			if parsed {
-				self.publish(&mut state);
-				self.fresh.store(true, Ordering::Release);
-			}
-			drop(state);
-			self.let_go();
-			let frame = crate::screen::PreparedSurfaceFrame::prepare(deferred);
-			let ready = PendingPrepared { frame, credit: consumed, generation };
-			let state = if self.waits.load(Ordering::Acquire) {
-				None
+		let mut stale = None;
+		let (parsed, consumed) = if let Some(ready) = pending.take() {
+			if state.screen.surface_generation() == ready.generation {
+				state.screen.apply_prepared_surface(ready.surface);
 			} else {
-				self.state.try_lock()
-			};
-			let Some(state) = state else {
-				*pending = Some(ready);
-				self.park();
-				return;
-			};
-			self.finish_prepared(state, ready);
-			return;
-		}
+				stale = Some(ready.surface);
+			}
+			(true, ready.credit)
+		} else {
+			state.take(&self.inbox);
+			let deadline = Instant::now() + JOB_SLICE;
+			let stop = || self.waits.load(Ordering::Relaxed) || Instant::now() >= deadline;
+			state.parse(JOB_CHUNK, stop, ParseTarget::Worker)
+		};
 		if parsed {
 			// Set under the lock, so the owner's pump finds it in the screen.
 			self.publish(&mut state);
 			self.fresh.store(true, Ordering::Release);
 		}
+		let deferred = state
+			.screen
+			.take_deferred_surface()
+			.map(|work| (work, state.screen.surface_generation()));
+		state.deferred_in_flight = deferred.is_some();
 		let more = state.backlogged();
 		drop(state);
 		self.let_go();
-		self.inbox.note_consumed(consumed, false);
+		drop(stale);
+		if deferred.is_none() {
+			self.inbox.note_consumed(consumed, false);
+		}
 		if parsed {
 			self.tell();
+		}
+		if let Some((work, generation)) = deferred {
+			*pending = Some(PendingPrepared { surface: work.prepare(), credit: consumed, generation });
+			return;
 		}
 		if !more {
 			// Publish the refill wait under the enqueue lock. Either the next
@@ -997,7 +987,7 @@ mod tests {
 	use stencil_thread::{Builder, Qos, Wake};
 	use web_time::Instant;
 
-	use super::{IDLE, Lease};
+	use super::{IDLE, Lease, ParseTarget, Worker};
 	use crate::{
 		Config, Event, Screen,
 		pty::{Inbox, Silent, SurfaceClock, Terminal},
@@ -1107,6 +1097,45 @@ mod tests {
 		drop(term);
 		assert!(!inbox.parses_in_background(), "a live worker must not keep its pane attached");
 		drop(resume);
+	}
+
+	#[test]
+	fn releasing_a_parked_parser_does_not_start_a_thread() {
+		let (report, reports) = flume::unbounded();
+		let inbox = Inbox::with_on_consumed(move |bytes, _| {
+			let _ = report.send((std::thread::current().id(), bytes));
+		});
+		let mut term = Terminal::remote(Screen::new(8, 1), Silent, &inbox);
+		term.parse_in_background(Wake::Noop);
+		let _ = term.screen();
+		let job = term.state.job.clone().unwrap();
+		*job.worker.lock() = Worker::Live;
+		inbox.push_output(Bytes::from_static(b"\x07"), 1);
+
+		let (retired, retirement) = flume::bounded(1);
+		let worker = Builder::new("test-parked-parser", Qos::User)
+			.spawn(move || {
+				job.run(Duration::ZERO);
+				let _ = retired.send(());
+			})
+			.unwrap();
+		let timeout = Duration::from_secs(5);
+		let id = worker.thread().id();
+		assert_eq!(reports.recv_timeout(timeout), Ok((id, 0)), "worker parked behind the owner");
+		// An immediate idle deadline gives a worker that treats PARKED as
+		// quiet a chance to exit before releasing the screen.
+		let _ = retirement.recv_timeout(Duration::from_millis(250));
+
+		term.release();
+		assert_eq!(
+			reports.recv_timeout(timeout),
+			Ok((id, 1)),
+			"the queued output must be parsed by the parked worker"
+		);
+		assert!(term.pump());
+		assert!(matches!(term.events()[..], [Event::Bell]));
+		assert_eq!(retirement.recv_timeout(timeout), Ok(()), "a quiet worker can still retire");
+		worker.join().unwrap();
 	}
 
 	/// When thread creation fails, the producer can keep relying on the
@@ -1227,6 +1256,118 @@ mod tests {
 		assert_eq!(term.screen().scrollback_text(), whole.scrollback_text());
 	}
 
+	#[cfg(unix)]
+	#[test]
+	fn owner_can_read_the_screen_while_its_parser_waits_for_a_cached_blob() {
+		use std::{fs, os::unix::fs::OpenOptionsExt as _, process::Command};
+
+		let dir = std::env::temp_dir().join(format!("stencil-parser-blob-{}", std::process::id()));
+		fs::create_dir_all(&dir).unwrap();
+		let id = crate::surface::sha256_hex(b"not yet present");
+		let path = dir.join(&id);
+		// Opening the FIFO for reading models a cache read that has not
+		// returned. No writer connects until after the screen read.
+		assert!(
+			Command::new("mkfifo")
+				.arg(&path)
+				.status()
+				.unwrap()
+				.success()
+		);
+		let png = b"\x89PNG\r\n\x1a\ncached reference";
+		let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"/>"#;
+		let png_id = crate::surface::sha256_hex(png);
+		let svg_id = crate::surface::sha256_hex(svg);
+		fs::write(dir.join(&png_id), png).unwrap();
+		fs::write(dir.join(&svg_id), svg).unwrap();
+
+		let mut screen = Screen::with_config(80, 24, Config {
+			surfaces: true,
+			blob_cache: Some(dir.clone()),
+			..Config::default()
+		});
+		screen.feed(b"\x1b_tsp;o;{\"id\":\"chat\",\"mode\":\"screen\"}\x1b\\");
+		let image =
+			|node: &str, blob: &str| serde_json::json!({"id":node,"k":"image","p":{"blob":blob}});
+		let frame = serde_json::json!({
+			"sf":"chat","s":1,"ops":[
+				["add","waiting","chat",null,image("waiting", &id)],
+				["add","cached","chat",null,image("cached", &png_id)],
+			],
+		});
+		let absent = crate::surface::sha256_hex(b"no cache entry");
+		let query = serde_json::json!({"q":"blobs", "ids":[absent, svg_id, png_id, svg_id]});
+		let (sent, received) = flume::bounded(1);
+		let inbox = Inbox::with_on_consumed(move |bytes, _| {
+			if bytes > 0 {
+				sent.send(bytes).unwrap();
+			}
+		});
+		let mut term = Terminal::remote(screen, Silent, &inbox);
+		term.parse_in_background(Wake::Noop);
+		inbox.push_output(Bytes::from(format!("\x1b_tsp;f;{frame}\x1b\\")), 42);
+		inbox.push_output(Bytes::from(format!("\x1b_tsp;q;{query}\x1b\\after")), 43);
+		let (seen, observed) = flume::bounded(1);
+		let owner = Builder::new("test-screen-owner", Qos::User)
+			.spawn(move || {
+				let deadline = Instant::now() + Duration::from_secs(5);
+				while term.screen().surfaces().live().unwrap().seq() == 0 {
+					term.release();
+					assert!(Instant::now() < deadline, "parser did not apply the frame");
+					std::thread::sleep(Duration::from_millis(1));
+				}
+				term.release();
+				seen.send(()).unwrap();
+				term
+			})
+			.unwrap();
+		let before_disk = observed.recv_timeout(Duration::from_secs(2));
+		let early_credit = received.try_recv();
+
+		// Unblock and join both sides even when the owner could not read.
+		let deadline = Instant::now() + Duration::from_secs(5);
+		loop {
+			match fs::OpenOptions::new()
+				.write(true)
+				.custom_flags(libc::O_NONBLOCK)
+				.open(&path)
+			{
+				Ok(writer) => {
+					drop(writer);
+					break;
+				},
+				Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+					assert!(Instant::now() < deadline, "parser never opened the cache entry");
+					std::thread::sleep(Duration::from_millis(1));
+				},
+				Err(error) => panic!("cannot open the test cache entry: {error}"),
+			}
+		}
+		let mut term = owner.join().unwrap();
+		let credit = received.recv_timeout(Duration::from_secs(5)).unwrap();
+		let credit = if credit == 42 {
+			credit + received.recv_timeout(Duration::from_secs(5)).unwrap()
+		} else {
+			credit
+		};
+		fs::remove_dir_all(dir).unwrap();
+		assert_eq!(before_disk, Ok(()), "screen read waited for the cache");
+		assert_eq!(early_credit, Err(flume::TryRecvError::Empty));
+		assert_eq!(credit, 85);
+		assert_eq!(term.screen_mut().take_missing_blobs(), [id]);
+		let replies = String::from_utf8(term.screen_mut().take_replies()).unwrap();
+		let blobs = replies
+			.split("\x1b\\")
+			.filter_map(|reply| reply.strip_prefix("\x1b_tsp;r;"))
+			.map(|body| serde_json::from_str::<serde_json::Value>(body).unwrap())
+			.find(|body| body["r"] == "blobs");
+		assert_eq!(blobs.unwrap()["have"], serde_json::json!([svg_id, png_id, svg_id]));
+		let screen = term.screen();
+		assert!(screen.runs(0)[0].text.starts_with("after"));
+		assert_eq!(screen.surfaces().blob(&png_id).unwrap().bytes(), png);
+		assert_eq!(screen.surfaces().blob(&svg_id).unwrap().bytes(), svg);
+	}
+
 	#[test]
 	fn mirror_only_returns_credit_after_parsing_its_preceding_bytes() {
 		let inbox = Inbox::new();
@@ -1236,8 +1377,8 @@ mod tests {
 		let mut lease = Lease::new(Screen::new(10, 2));
 		let state = lease.get_mut();
 		state.take(&inbox);
-		assert_eq!(state.parse(1, || true, None, false), (true, 0));
-		assert_eq!(state.parse(1, || true, None, false), (true, 512));
+		assert_eq!(state.parse(1, || true, ParseTarget::Owner(None)), (true, 0));
+		assert_eq!(state.parse(1, || true, ParseTarget::Owner(None)), (true, 512));
 		assert!(state.screen.runs(0)[0].text.starts_with("ab"));
 	}
 
@@ -1267,7 +1408,7 @@ mod tests {
 			ops: vec![json!(["add", "t", "p", null, {"id":"t","k":"text","p":{"text":"old"}}])],
 		});
 		state.take(&inbox);
-		state.parse(2, || false, Some(&mut tee), false);
+		state.parse(2, || false, ParseTarget::Owner(Some(&mut tee)));
 		inbox.push(b"\x1b\\\xe7");
 		inbox.push_surface_frame(Frame {
 			sf:  "p".into(),
@@ -1277,7 +1418,7 @@ mod tests {
 		inbox.push_credit(12);
 		inbox.push(b"\x95\x8c\x1b]2;after\x07\x1b_tsp;f;{\"sf\":\"p\",\"s\":3,\"ops\":[[\"text\",\"t\",\"append\",\"!\"]]}\x1b\\");
 		state.take(&inbox);
-		assert_eq!(state.parse(2, || false, Some(&mut tee), false), (true, 12));
+		assert_eq!(state.parse(2, || false, ParseTarget::Owner(Some(&mut tee))), (true, 12));
 
 		let check = |s: &mut Screen| {
 			let surface = s.surfaces().iter().find(|s| s.is_open()).unwrap();
@@ -1299,7 +1440,7 @@ mod tests {
 		inbox.push(b"\x1b_tsp;x;{\"id\":\"p\",\"keep\":false}\x1b\\");
 		inbox.push_surface_frame(Frame { sf: "p".into(), s: 4, ops: vec![] });
 		state.take(&inbox);
-		state.parse(2, || false, None, false);
+		state.parse(2, || false, ParseTarget::Owner(None));
 		assert!(state.screen.surfaces().iter().all(|s| !s.is_open()));
 	}
 
@@ -1328,11 +1469,11 @@ mod tests {
 		let state = lease.get_mut();
 		state.take(&inbox);
 
-		state.parse(1, || true, None, false);
+		state.parse(1, || true, ParseTarget::Owner(None));
 		assert!(!released.load(Ordering::Relaxed), "the chunk still has an unread byte");
-		state.parse(1, || true, None, false);
+		state.parse(1, || true, ParseTarget::Owner(None));
 		assert!(released.load(Ordering::Relaxed), "the consumed payload must not stay allocated");
-		state.parse(1, || true, None, false);
+		state.parse(1, || true, ParseTarget::Owner(None));
 		assert!(state.screen.runs(0)[0].text.starts_with("abc"));
 	}
 
@@ -1347,7 +1488,7 @@ mod tests {
 		assert_eq!(term.exit_status(), None, "output still queued");
 		let state = term.state.get_mut();
 		state.take(&inbox);
-		state.parse(2, || true, None, false);
+		state.parse(2, || true, ParseTarget::Owner(None));
 		assert_eq!(term.exit_status(), None, "output only partially parsed");
 		term.pump();
 		assert_eq!(term.exit_status(), Some(7));

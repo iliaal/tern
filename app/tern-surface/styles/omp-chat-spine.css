@@ -1798,6 +1798,7 @@
 	}
 	/* a dialog over the composer shares the composer's paper, a hairline between them */
 	:scope .sf-col[data-role='omp.dock.dialog'] {
+		--ask-peek-x: 12px;
 		margin: 0 0 6px;
 		border-radius: 0;
 		overflow: visible;
@@ -1841,7 +1842,8 @@
 		> .sf-col:is(
 			[data-role='omp.overlay.permission'],
 			[data-role='omp.overlay.ask'],
-			[data-role='omp.overlay.login']
+			[data-role='omp.overlay.login'],
+			[data-role='omp.ask.card']
 		) {
 		--aq-x: 12px;
 	}

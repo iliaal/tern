@@ -100,6 +100,11 @@ pub struct Tab {
 	/// The block shown over the whole tab for a look, in no split
 	/// (`session::glimpse`).
 	pub glimpse: Option<Glimpse>,
+
+	/// The Files pane width chosen for this tab, otherwise the window's default.
+	pub files_width:         Option<u16>,
+	/// Pane that opened this tab, to focus when this tab closes while active.
+	pub(crate) return_focus: Option<u64>,
 }
 
 impl Tab {
@@ -118,6 +123,8 @@ impl Tab {
 			pips: Vec::new(),
 			sheets: Vec::new(),
 			glimpse: None,
+			files_width: None,
+			return_focus: None,
 		}
 	}
 
@@ -198,6 +205,25 @@ impl TabColor {
 }
 
 impl Session {
+	/// The active tab's Files width before it is fit to the viewport.
+	pub(crate) fn files_width(&self) -> u16 {
+		self
+			.tab()
+			.and_then(|tab| tab.files_width)
+			.unwrap_or(self.window_chrome.files.width)
+	}
+
+	/// Resizing Files leaves the window default and every other tab alone.
+	pub(crate) fn set_files_width(&mut self, width: u16) {
+		let width = crate::settings::clamp_files_width(width);
+		if let Some(tab) = self.tab_mut()
+			&& tab.files_width != Some(width)
+		{
+			tab.files_width = Some(width);
+			self.touch();
+		}
+	}
+
 	/// Tab `id`, in whichever space it belongs to.
 	pub fn tab_by_id(&self, id: u64) -> Option<&Tab> {
 		self.tabs.iter().find(|t| t.id == id)

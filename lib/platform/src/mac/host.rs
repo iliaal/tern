@@ -762,8 +762,8 @@ impl Host {
 	/// Shows `path` selected in the file manager (Electron
 	/// `shell.showItemInFolder`).
 	///
-	/// macOS: `NSWorkspace activateFileViewerSelectingURLs:`; fails when the
-	/// path does not exist.
+	/// macOS: `open -R`; fails when the path does not exist. Waits for Finder:
+	/// a worker reveals through [`OpenTarget`](crate::OpenTarget) instead.
 	pub fn reveal_path(&mut self, path: &Path) -> Result<(), HostError> {
 		shell::reveal_path(path)
 	}
@@ -1461,6 +1461,12 @@ impl Host {
 	/// [`commit_geometry`](Self::commit_geometry): yes.
 	#[cfg(feature = "webview")]
 	pub const fn webviews_in_step(&self) -> bool {
+		true
+	}
+
+	/// Always `true`: a web view is made at once.
+	#[cfg(feature = "webview")]
+	pub const fn webviews_ready(&self) -> bool {
 		true
 	}
 

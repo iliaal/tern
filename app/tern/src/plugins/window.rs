@@ -16,10 +16,10 @@
 //! "Plugin <name>: <hook> failed" with the error's first line.
 
 use std::{
+	borrow::Cow,
 	cell::RefCell,
 	collections::{BTreeMap, HashMap, VecDeque},
 	hash::Hash,
-	path::PathBuf,
 	rc::{Rc, Weak},
 	time::{Duration, Instant},
 };
@@ -36,7 +36,8 @@ use stencil_ui::Document;
 use tern_plugins::{
 	catalog::{Entry, Problem, Status},
 	clock::Clock,
-	manifest::{self, Package, Paths},
+	manifest::{Package, Paths},
+	sources::Sources,
 	vm::{self, Children, Context, Failure, Setup, Vm},
 	watch::Watcher,
 	widget::{self, WidgetView},
@@ -50,6 +51,7 @@ use super::{
 use crate::{
 	reviews,
 	session::{Toast, hosts},
+	settings::Settings,
 	view::{
 		Tern,
 		git::review::{self, Watched},
@@ -59,8 +61,13 @@ use crate::{
 
 pub mod carly;
 mod mounts;
+mod reads;
 mod secrets;
+mod sheets;
 mod tools;
+
+use reads::{Asked, Found, Half, Job, Reading};
+use sheets::Lookups;
 
 /// The budget of a chrome formatter or an `available` check.
 const FORMATTER: Duration = Duration::from_millis(4);
@@ -69,7 +76,7 @@ const CALL: Duration = Context::Window.budget();
 /// Most inputs a formatter's cache keeps before it starts over.
 const CACHE_MAX: usize = 256;
 /// The `tern.on` names the window context knows.
-const EVENTS: [&str; 28] = [
+const EVENTS: [&str; 31] = [
 	"window_start",
 	"locale",
 	"canvas_action",
@@ -82,9 +89,12 @@ const EVENTS: [&str; 28] = [
 	"agent_state",
 	"review_changed",
 	"git_changed",
+	"settings_changed",
 	"focus",
 	"pane_created",
 	"pane_closed",
+	"pane_exited",
+	"pane_alert_changed",
 	"tab_created",
 	"tab_closed",
 	"command_started",
@@ -120,6 +130,9 @@ pub struct Window {
 	/// What the open repositories last held, while a plugin listens to
 	/// `git_changed`.
 	repos:    Option<HashMap<Place, RepoSeen>>,
+	/// The preferences at the last render, while a plugin listens to
+	/// `settings_changed`.
+	settings: Option<Box<Settings>>,
 	/// What reaches outside the VMs: the wake, the watcher, Carly's queued
 	/// questions and the processes that outlive a reload.
 	host:     Host,
@@ -288,6 +301,8 @@ struct Host {
 	actions:    Vec<String>,
 	/// Watches the plugins directory (none for ephemeral sessions).
 	watcher:    Option<Watcher>,
+	/// The packages a reload asked for, while a worker reads them.
+	reading:    Option<Reading>,
 	/// The window's wake, once it exists: timers, processes and the
 	/// watcher call it from other threads.
 	wake:       stencil_thread::Later,
@@ -300,21 +315,23 @@ struct Host {
 /// One loaded plugin's window half.
 struct WindowPlugin {
 	/// An unfinished batch, in VM order. Drop its Lua handles before the VM.
-	pending:  std::vec::IntoIter<vm::Ready>,
+	pending:        std::vec::IntoIter<vm::Ready>,
 	/// Events still in the session when this VM replaced another. Other
 	/// plugins and non-Lua observers still need that prefix.
-	skip:     usize,
+	skip:           usize,
 	/// Its VM.
-	vm:       Vm,
-	/// Its package directory (its sheets' `url()`s resolve there).
-	dir:      PathBuf,
+	vm:             Vm,
+	/// Its `tern.css` sheets waiting for the files they name.
+	lookups:        Lookups,
+	/// The revision of its widget sheet, carried by its rendered widgets.
+	style_revision: Option<u64>,
 	/// What its entry registered.
-	handlers: Rc<RefCell<Handlers>>,
+	handlers:       Rc<RefCell<Handlers>>,
 	/// Its `[ui.<name>]` entries, which `tern.ui.mount` mounts by name.
-	ui:       Vec<Rc<tern_plugins::catalog::UiBundle>>,
+	ui:             Vec<Rc<tern_plugins::catalog::UiBundle>>,
 	/// Its package's own icons, which its commands and widgets name.
 	/// Held for its drop, which lets them go.
-	_icons:   tern_surface::icons::PackageIcons,
+	_icons:         tern_surface::icons::PackageIcons,
 }
 
 /// What a plugin's window entry registered.
@@ -493,6 +510,12 @@ impl Window {
 		self.contrib.formatters
 	}
 
+	/// Whether a reload still waits for its packages to be read, or a
+	/// `tern.css` sheet for the files it names.
+	pub fn reading(&self) -> bool {
+		self.host.reading.is_some() || self.registry.plugins.iter().any(|p| !p.lookups.is_empty())
+	}
+
 	/// Whether the window settled and `window_start` ran.
 	pub const fn settled(&self) -> bool {
 		self.registry.settled
@@ -636,6 +659,16 @@ impl Window {
 		};
 		by.insert(at, view.clone());
 		view
+	}
+
+	/// The widget sheet revision loaded by the current window renderer.
+	pub(super) fn widget_style_revision(&self, plugin: &str) -> Option<u64> {
+		self
+			.registry
+			.plugins
+			.iter()
+			.find(|p| p.vm.id() == plugin)?
+			.style_revision
 	}
 
 	/// Runs plugin `plugin`'s widget `widget`'s `render` for `pane`.
@@ -789,22 +822,23 @@ impl Def {
 }
 
 impl WindowPlugin {
-	/// Runs `package`'s window entry `entry` in a fresh VM of the window
-	/// with key `key` (`TERN_WINDOW_KEY` for its processes; each call with
-	/// a `cx` sets it again, [`cx::scoped`]), its processes joining
+	/// Runs `package`'s window entry, read into `sources`, in a fresh VM of
+	/// the window with key `key` (`TERN_WINDOW_KEY` for its processes; each call
+	/// with a `cx` sets it again, [`cx::scoped`]), its processes joining
 	/// `children`.
 	fn start(
 		package: &Package,
-		entry: &str,
+		sources: Sources,
 		paths: &Paths,
 		key: &str,
 		wake: stencil_thread::Wake,
 		clock: Clock,
 		children: &Children,
 	) -> Result<Self, String> {
+		let entry = sources.entry().to_owned();
 		let vm = Vm::new(Setup {
 			context: Context::Window,
-			owner: vm::Owner::from(package),
+			owner: vm::Owner { sources: Some(sources), ..vm::Owner::from(package) },
 			profile: vm::Profile::Plugin,
 			data: package.data_dir(paths),
 			wake: wake.clone(),
@@ -825,7 +859,7 @@ impl WindowPlugin {
 		let handlers = Rc::new(RefCell::new(Handlers::default()));
 		let entries: Rc<[String]> = package.ui.iter().map(|b| b.name.clone()).collect();
 		mounts::install(&vm, &handlers, wake.clone(), entries).map_err(|e| e.to_string())?;
-		install(&vm, &handlers, wake).map_err(|e| e.to_string())?;
+		install(&vm, &handlers, wake.clone()).map_err(|e| e.to_string())?;
 		let mut icons = tern_surface::icons::PackageIcons::default();
 		icons.set(
 			package
@@ -833,12 +867,13 @@ impl WindowPlugin {
 				.iter()
 				.map(|(name, svg)| (package.id(), name.as_str(), svg.as_str())),
 		);
-		vm.run(&package.path(entry))?;
+		vm.run(&entry)?;
 		Ok(Self {
 			pending: Default::default(),
 			skip: 0,
 			vm,
-			dir: package.dir.clone(),
+			lookups: Lookups::new(package.id(), package.dir.clone(), wake),
+			style_revision: widget::style_revision(&package.widget_css),
 			handlers,
 			ui: package.ui.iter().cloned().map(Rc::new).collect(),
 			_icons: icons,
@@ -1333,6 +1368,14 @@ fn event_table(lua: &Lua, event: &Event) -> mlua::Result<Table> {
 		Event::PaneCreated { pane } | Event::PaneClosed { pane } | Event::ReviewChanged { pane } => {
 			t.set("pane", lua_id(*pane))?;
 		},
+		Event::PaneExited { pane, status } => {
+			t.set("pane", lua_id(*pane))?;
+			t.set("status", *status)?;
+		},
+		Event::PaneAlertChanged { pane, alert } => {
+			t.set("pane", lua_id(*pane))?;
+			t.set("alert", *alert)?;
+		},
 		Event::TabCreated { tab } | Event::TabClosed { tab } => t.set("tab", lua_id(*tab))?,
 		Event::CommandStarted { pane, line, .. } => {
 			t.set("pane", lua_id(*pane))?;
@@ -1362,6 +1405,7 @@ fn event_table(lua: &Lua, event: &Event) -> mlua::Result<Table> {
 			t.set("new", *new)?;
 		},
 		Event::GitChanged { repo } => t.set("repo", repo.as_str())?,
+		Event::SettingsChanged => {},
 		Event::FloatMoved { pane, tab, over, corner, stashed, docked } => {
 			t.set("pane", lua_id(*pane))?;
 			t.set("tab", lua_id(*tab))?;
@@ -1614,6 +1658,32 @@ fn learn_repos(app: &mut Tern) {
 	}
 }
 
+/// Starts or stops comparing preferences, as plugins listen to
+/// `settings_changed`; what they are at the start is no change.
+fn learn_settings(app: &mut Tern) {
+	if !listens(&app.plugins, "settings_changed") {
+		app.plugins.settings = None;
+	} else if app.plugins.settings.is_none() {
+		app.plugins.settings = Some(Box::new(app.session.settings.clone()));
+	}
+}
+
+/// Queues a `settings_changed` event when the window's preferences differ
+/// from those at the last render, while a plugin listens.
+pub fn settings_rendered(app: &mut Tern) {
+	let now = &app.session.settings;
+	let Some(before) = app.plugins.settings.as_deref_mut().filter(|s| *s != now) else {
+		return;
+	};
+	before.clone_from(now);
+	let events = &mut app.session.plugin.events;
+	if !events.contains(&Event::SettingsChanged) {
+		events.push(Event::SettingsChanged);
+	}
+	// Saving a preference renders without waking the plugins.
+	app.service_wake(Capability::Plugins).wake();
+}
+
 /// Runs `f` with the runtime out of `app` (re-entered hook paths find no
 /// plugins), then puts it back: installs the sheets and reads the
 /// registrations the call made, runs a reload asked meanwhile, and (with
@@ -1649,7 +1719,8 @@ fn with_inner<R>(app: &mut Tern, render: bool, f: impl FnOnce(&mut Window, &mut 
 	for name in inner.host.actions {
 		run_action(app, &name);
 	}
-	if render && app.plugins.registry.live && app.plugins.registry.reload_asked {
+	if render && app.plugins.registry.live && std::mem::take(&mut app.plugins.registry.reload_asked)
+	{
 		reload(app);
 	}
 	if render && (app.session.version != version || app.session.out.toasts_queued() != toasts) {
@@ -1696,22 +1767,41 @@ fn schedule_poll(app: &mut Tern) {
 	}
 }
 
-/// Installs the sheets plugins added with `tern.css` and, when they
-/// registered rows, binds or formatters, reads them (and the keymap
-/// follows); a registration or `tern.chrome.refresh` drops the formatters'
-/// caches and asks for a chrome redraw.
+/// Installs the sheets plugins added with `tern.css` (one that names files
+/// once a worker found them, [`Lookups`]) and, when they registered rows, binds
+/// or formatters, reads them (and the keymap follows); a registration or
+/// `tern.chrome.refresh` drops the formatters' caches and asks for a chrome
+/// redraw.
 fn settle(app: &mut Tern) {
 	carly::poll(&app.plugins);
 	let Registry { plugins, sheets, .. } = &mut app.plugins.registry;
 	let (mut changed, mut refresh) = (false, false);
-	for p in plugins.iter() {
+	for p in plugins.iter_mut() {
+		let id = p.vm.id();
+		let full = |name: &str| format!("plugin:local:{id}:{name}");
+		// Before the sheets added since, which replace them.
+		for (name, source) in p.lookups.landed() {
+			install_sheet(&mut app.ui, sheets, &full(&name), &source);
+		}
 		let mut h = p.handlers.borrow_mut();
 		changed |= h.changed;
 		refresh |= std::mem::take(&mut h.refresh);
 		for (name, source) in h.sheets.drain(..) {
-			let id = p.vm.id();
-			let source = super::css::resolve_urls(&source, id, Some(&p.dir));
-			install_sheet(&mut app.ui, sheets, &format!("plugin:local:{id}:{name}"), &source);
+			let sheet = full(&name);
+			match super::css::without_files(&source) {
+				Cow::Borrowed(source) => {
+					p.lookups.cancel(&name);
+					install_sheet(&mut app.ui, sheets, &sheet, source);
+				},
+				Cow::Owned(bare) => {
+					// A new one takes its place in the cascade now; one in place
+					// stays until its successor is ready.
+					if !sheets.contains(&sheet) {
+						install_sheet(&mut app.ui, sheets, &sheet, &bare);
+					}
+					p.lookups.start(name, source);
+				},
+			}
 		}
 	}
 	if refresh {
@@ -1737,6 +1827,7 @@ fn settle(app: &mut Tern) {
 	}
 	mounts::sync(app);
 	learn_reviews(app);
+	learn_settings(app);
 }
 
 /// Puts sheet `name` (`src`) in place, last in the cascade the first time,
@@ -1784,28 +1875,121 @@ fn invoke<R>(
 /// Loads this machine's plugins into the window (`Tern::new`, after the
 /// sheets, before the keymap is first applied): their styles, window
 /// entries and the watch on their directory. Failures become toasts.
+///
+/// Reads them here: the window has no frame to hold up yet, and its first
+/// one needs their keys and routes.
 pub fn load(app: &mut Tern) {
 	let wake = app.plugins.host.wake.clone();
 	let version = app.plugins.registry.version;
 	// Headless runs stay deterministic: their windows start without
 	// plugins, and load them only when asked (world command `plugins
 	// fixtures`).
-	let wanted = !app.session.ephemeral();
-	app.plugins = start(app, wanted, wake, version, &[], HashMap::new());
+	let found = if app.session.ephemeral() {
+		None
+	} else {
+		job(app, Asked::All).map(Job::read)
+	};
+	app.plugins = start(app, found, wake, version, &[], HashMap::new());
 	settle(app);
 }
 
-/// Drops and recreates every plugin's VM, sheets and keymap layer.
+/// Drops and recreates every plugin's VM, sheets and keymap layer, once a
+/// worker has read the packages ([`reads`]).
 ///
 /// The watcher, Reload plugins and Preferences ask for it; every plugin's
 /// `unload` handlers run first, and `window_start` runs only for plugins
 /// whose handlers never ran in this window. Asked during a plugin call, it
-/// runs once the call returns.
+/// is read once the call returns.
 pub fn reload(app: &mut Tern) {
+	ask(app, Asked::All);
+}
+
+/// Reloads plugin `id` alone.
+///
+/// Drops and recreates plugin `id`'s VM, sheets and registrations only
+/// (`tern plugin reload <id>`), once a worker has read its package; the
+/// other plugins keep running as they are. Its `window_start` handlers
+/// don't run again, as with [`reload`]; asked during a plugin call, every
+/// plugin reloads once the call returns.
+pub fn reload_one(app: &mut Tern, id: &str) {
+	ask(app, Asked::Only(vec![id.to_owned()]));
+}
+
+/// Starts reading the plugins `asked`, or has it follow the reading under
+/// way; [`land`] then replaces them.
+fn ask(app: &mut Tern, asked: Asked) {
 	if !app.plugins.registry.live {
 		app.plugins.registry.reload_asked = true;
 		return;
 	}
+	if let Some(reading) = &mut app.plugins.host.reading {
+		reading.then(asked);
+		return;
+	}
+	let wanted = !app.session.ephemeral() || super::overridden();
+	let Some(job) = wanted.then(|| job(app, asked.clone())).flatten() else {
+		land(app, asked, None);
+		return;
+	};
+	let wake = stencil_thread::Wake::Later(app.plugins.host.wake.clone());
+	match Reading::start(job, wake) {
+		Ok(reading) => app.plugins.host.reading = Some(reading),
+		Err(error) => {
+			tracing::error!(%error, "cannot start reading the plugins; they stay as they are");
+		},
+	}
+}
+
+/// What loading the plugins `asked` reads; `None` without a config
+/// directory.
+fn job(app: &Tern, asked: Asked) -> Option<Job> {
+	let paths = super::paths()?;
+	let ephemeral = app.session.ephemeral();
+	Some(Job {
+		paths,
+		switches: ephemeral.then(|| super::switches(&app.session.settings)),
+		watch: (!ephemeral && asked == Asked::All)
+			.then(|| stencil_thread::Wake::Later(app.plugins.host.wake.clone())),
+		asked,
+	})
+}
+
+/// Puts a finished reading's plugins in place, and starts the next one asked
+/// for meanwhile.
+fn land_read(app: &mut Tern) {
+	if !app.plugins.registry.live {
+		return;
+	}
+	let Some(landed) = Reading::landed(&mut app.plugins.host.reading) else {
+		return;
+	};
+	if landed.found.is_some() {
+		land(app, landed.asked, landed.found);
+	} else {
+		tracing::error!("reading the plugins failed; they stay as they are");
+	}
+	if let Some(next) = landed.next {
+		ask(app, next);
+	}
+}
+
+/// Replaces the plugins `asked` with those `found` (`None`: no plugins).
+fn land(app: &mut Tern, asked: Asked, found: Option<Found>) {
+	let all = asked == Asked::All;
+	match asked {
+		Asked::All => land_all(app, found),
+		Asked::Only(ids) => land_only(app, &ids, found),
+	}
+	crate::view::keys::apply(app);
+	if all && app.plugins.registry.settled {
+		window_start(app);
+	}
+	schedule_poll(app);
+	app.render();
+}
+
+/// Replaces every plugin with those `found`.
+fn land_all(app: &mut Tern, found: Option<Found>) {
 	let mut old = std::mem::take(&mut app.plugins);
 	for p in &old.registry.plugins {
 		unload(p, app);
@@ -1820,28 +2004,27 @@ pub fn reload(app: &mut Tern) {
 		(old.registry.settled, std::mem::take(&mut old.registry.started), old.registry.version);
 	let failed = std::mem::take(&mut old.registry.failed);
 	let children = std::mem::take(&mut old.host.children);
+	if let Some(watcher) = old.host.watcher.take() {
+		// Its drop waits for its threads, which may be waiting for the disk. A
+		// refused thread drops it here.
+		let _ = stencil_thread::blocking::run(stencil_thread::Qos::Background, move || drop(watcher));
+	}
 	drop(old);
-	let wanted = !app.session.ephemeral() || super::overridden();
-	app.plugins = start(app, wanted, wake, version, &failed, children);
+	app.plugins = start(app, found, wake, version, &failed, children);
+	app.plugins.registry.settled = settled;
 	app.plugins.registry.started = started;
 	app.plugins
 		.after_reload(None, app.session.plugin.events.len());
 	settle(app);
-	crate::view::keys::apply(app);
-	if settled {
-		window_start(app);
-	}
-	schedule_poll(app);
-	app.render();
 }
 
-/// A loaded runtime: every allowed package's styles, every window entry
-/// run, the directory watched (`wanted` false: none of them), the plugins'
-/// processes joining their `children`. Load failures are toasted unless
-/// they are exactly `prior`'s.
+/// A runtime of the plugins `found` (`None`: none of them): every allowed
+/// package's styles, every window entry run, the plugins' processes joining
+/// their `children`. Load failures are toasted unless they are exactly
+/// `prior`'s.
 fn start(
 	app: &mut Tern,
-	wanted: bool,
+	found: Option<Found>,
 	wake: stencil_thread::Later,
 	version: u64,
 	prior: &[(String, String)],
@@ -1853,114 +2036,122 @@ fn start(
 		host: Host { wake, children, ..Host::default() },
 		..Window::default()
 	};
-	let Some(paths) = super::paths().filter(|_| wanted) else {
+	let Some(mut found) = found else {
 		window.rebuild();
 		return window;
 	};
-	let switches = super::switches_for(&app.session);
-	let installed = manifest::load(&paths.plugins);
-	for problem in &installed.problems {
+	for problem in &found.installed.problems {
 		tracing::warn!(dir = problem.dir, error = problem.error, "not a usable plugin");
 	}
-	let vm_wake = stencil_thread::Wake::Later(window.host.wake.clone());
 	let mut toasts = Vec::new();
-	for package in &installed.packages {
-		start_package(app, &mut window, package, &paths, &switches, &vm_wake, &mut toasts);
+	for package in &found.installed.packages {
+		let half = found.halves.remove(package.id());
+		start_package(app, &mut window, package, half, &found.paths, &mut toasts);
 	}
-	crate::syntaxes::plugins(crate::syntaxes::enabled(&installed, &switches));
+	crate::syntaxes::plugins(crate::syntaxes::enabled(&found.installed, &found.switches));
 	if window.registry.failed != prior {
 		app.session.out.toast_all(toasts);
 	}
 	tracing::debug!(count = window.registry.plugins.len(), "plugin window halves loaded");
-	window.registry.problems.clone_from(&installed.problems);
-	if !app.session.ephemeral() {
-		window.host.watcher = Some(Watcher::new(&paths.plugins, &installed, vm_wake));
-	}
+	window.registry.problems = found.installed.problems;
+	window.host.watcher = found.watcher;
 	window.rebuild();
 	window
 }
 
-/// Loads `package` into `window` when `switches` allow it: its styles and
-/// its window entry, run in a fresh VM. A failure to load is logged, kept
-/// in `window.registry.failed` and queued in `toasts`.
+/// Loads `package` into `window` from what was read of it: its styles and
+/// its window entry, run in a fresh VM. Without a `half` the settings turn it
+/// off. A failure to load is logged, kept in `window.registry.failed` and
+/// queued in `toasts`.
 fn start_package(
 	app: &mut Tern,
 	window: &mut Window,
 	package: &Package,
+	half: Option<Half>,
 	paths: &Paths,
-	switches: &manifest::Switches,
-	vm_wake: &stencil_thread::Wake,
 	toasts: &mut Vec<Toast>,
 ) {
 	let id = package.id();
-	if !switches.allows(id) {
+	let Some(half) = half else {
 		window
 			.registry
 			.entries
 			.push(package.entry(Status::Disabled));
 		return;
-	}
-	// The package's sheets, then each UI entry's, confined to its mounts
-	// (`[data-ui=<name>]`): what the web tab installs from the catalog
-	// (`view::plugins::sync_css`).
-	if !package.css.is_empty() || package.ui.iter().any(|b| !b.styles.is_empty()) {
-		let mut sheet = package.css.clone();
-		for bundle in &package.ui {
-			sheet.push_str(&bundle.styles);
-		}
+	};
+	if !half.styles.is_empty() {
 		install_sheet(
 			&mut app.ui,
 			&mut window.registry.sheets,
 			&format!("plugin:local:{id}:styles"),
-			&super::css::resolve_urls(&sheet, id, Some(&package.dir)),
+			&half.styles,
+		);
+	}
+	if let Some(sheet) = &half.widget_styles {
+		install_sheet(
+			&mut app.ui,
+			&mut window.registry.sheets,
+			&format!("plugin:local:{id}:widget:styles"),
+			sheet,
 		);
 	}
 	let mut catalog = package.entry(Status::Ready);
-	catalog.status = match package.manifest.window.as_deref() {
-		None => Status::Ready,
-		Some(entry) => {
-			let children = window.host.children.entry(id.to_owned()).or_default();
-			let key = app.session.window_key();
-			let clock = app.session.plugin_time();
-			match WindowPlugin::start(package, entry, paths, key, vm_wake.clone(), clock, children) {
-				Ok(plugin) => {
-					window.registry.plugins.push(plugin);
-					Status::Ready
-				},
-				Err(error) => {
-					tracing::warn!(plugin = id, %error, "plugin window entry failed to load");
-					let sub = error.lines().next().unwrap_or_default().to_owned();
-					toasts.push(Toast {
-						level: ToastLevel::Error,
-						text: stencil_i18n::tr!(
-							"cli.plugins_window.plugin_failed_to_load",
-							value_1 = stencil_i18n::Arg::display(&(catalog.localized_name())),
-						),
-						sub,
-						pane: None,
-					});
-					window.registry.failed.push((id.to_owned(), error.clone()));
-					Status::Failed(error)
-				},
-			}
-		},
-	};
+	if let Some(sources) = half.sources {
+		let wake = stencil_thread::Wake::Later(window.host.wake.clone());
+		let children = window.host.children.entry(id.to_owned()).or_default();
+		let key = app.session.window_key();
+		let clock = app.session.plugin_time();
+		let started = sources.and_then(|sources| {
+			WindowPlugin::start(package, sources, paths, key, wake, clock, children)
+		});
+		match started {
+			Ok(plugin) => window.registry.plugins.push(plugin),
+			Err(error) => {
+				tracing::warn!(plugin = id, %error, "plugin window entry failed to load");
+				let sub = error.lines().next().unwrap_or_default().to_owned();
+				toasts.push(Toast {
+					level: ToastLevel::Error,
+					text: stencil_i18n::tr!(
+						"cli.plugins_window.plugin_failed_to_load",
+						value_1 = stencil_i18n::Arg::display(&(catalog.localized_name())),
+					),
+					sub,
+					pane: None,
+				});
+				window.registry.failed.push((id.to_owned(), error.clone()));
+				catalog.status = Status::Failed(error);
+			},
+		}
+	}
 	window.registry.entries.push(catalog);
 }
 
-/// Reloads plugin `id` alone.
-///
-/// Drops and recreates plugin `id`'s VM, sheets and registrations only
-/// (`tern plugin reload <id>`); the other plugins keep running as they
-/// are. Its `window_start` handlers don't run again, as with [`reload`];
-/// asked during a plugin call, every plugin reloads once the call returns.
-pub fn reload_one(app: &mut Tern, id: &str) {
-	if !app.plugins.registry.live {
-		app.plugins.registry.reload_asked = true;
-		return;
-	}
-	let _span = tracing::debug_span!("plugins_window_reload_one", plugin = id).entered();
+/// Replaces the plugins `ids` with those `found`, leaving the others as they
+/// are.
+fn land_only(app: &mut Tern, ids: &[String], mut found: Option<Found>) {
+	let _span = tracing::debug_span!("plugins_window_reload_only", plugins = ?ids).entered();
 	let mut window = std::mem::take(&mut app.plugins);
+	for id in ids {
+		replace(app, &mut window, id, found.as_mut());
+	}
+	if let Some(found) = &found {
+		crate::syntaxes::plugins(crate::syntaxes::enabled(&found.installed, &found.switches));
+	}
+	window.registry.entries.sort_by(|a, b| a.id.cmp(&b.id));
+	window
+		.registry
+		.plugins
+		.sort_by(|a, b| a.vm.id().cmp(b.vm.id()));
+	for id in ids {
+		window.after_reload(Some(id), app.session.plugin.events.len());
+	}
+	window.rebuild();
+	app.plugins = window;
+	settle(app);
+}
+
+/// Takes plugin `id` out of `window` and starts it again as `found`.
+fn replace(app: &mut Tern, window: &mut Window, id: &str, found: Option<&mut Found>) {
 	window.mounts.retire_plugin(app, id);
 	if let Some(at) = window.registry.plugins.iter().position(|p| p.vm.id() == id) {
 		let old = window.registry.plugins.remove(at);
@@ -1990,31 +2181,15 @@ pub fn reload_one(app: &mut Tern, id: &str) {
 		.cloned();
 	window.registry.failed.retain(|(f, _)| f != id);
 	let mut toasts = Vec::new();
-	if let Some(paths) = super::paths() {
-		let switches = super::switches_for(&app.session);
-		let installed = manifest::load(&paths.plugins);
-		if let Some(package) = installed.packages.iter().find(|p| p.id() == id) {
-			let vm_wake = stencil_thread::Wake::Later(window.host.wake.clone());
-			start_package(app, &mut window, package, &paths, &switches, &vm_wake, &mut toasts);
-		}
-		crate::syntaxes::plugins(crate::syntaxes::enabled(&installed, &switches));
+	if let Some(Found { paths, installed, halves, .. }) = found
+		&& let Some(package) = installed.packages.iter().find(|p| p.id() == id)
+	{
+		start_package(app, window, package, halves.remove(id), paths, &mut toasts);
 	}
-	window.registry.entries.sort_by(|a, b| a.id.cmp(&b.id));
-	window
-		.registry
-		.plugins
-		.sort_by(|a, b| a.vm.id().cmp(b.vm.id()));
-	window.after_reload(Some(id), app.session.plugin.events.len());
 	// The same failure as before is not toasted again.
 	if window.registry.failed.iter().find(|(f, _)| f == id) != failed_before.as_ref() {
 		app.session.out.toast_all(toasts);
 	}
-	window.rebuild();
-	app.plugins = window;
-	settle(app);
-	crate::view::keys::apply(app);
-	schedule_poll(app);
-	app.render();
 }
 
 /// Gives the plugins the window's wake (timers, processes and the
@@ -2939,9 +3114,11 @@ pub fn poll(app: &mut Tern) -> Option<Instant> {
 		.watcher
 		.as_ref()
 		.is_some_and(Watcher::dirty);
-	if app.plugins.registry.live && (dirty || app.plugins.registry.reload_asked) {
+	if app.plugins.registry.live && (std::mem::take(&mut app.plugins.registry.reload_asked) || dirty)
+	{
 		reload(app);
 	}
+	land_read(app);
 	mounts::deliver(app);
 	mounts::refresh(app);
 	let failures = app.plugins.chrome.failures.take();
@@ -2995,6 +3172,8 @@ pub fn poll(app: &mut Tern) -> Option<Instant> {
 /// `app`'s only window plugin (tests elsewhere in the crate).
 #[cfg(test)]
 pub fn load_entry(app: &mut Tern, dir: &std::path::Path, id: &str, entry: &str) {
+	use tern_plugins::manifest;
+
 	std::fs::write(dir.join("window.luau"), entry).expect("entry");
 	let package = Package {
 		dir: dir.to_path_buf(),
@@ -3011,7 +3190,7 @@ pub fn load_entry(app: &mut Tern, dir: &std::path::Path, id: &str, entry: &str) 
 	let paths = Paths { plugins: dir.to_path_buf(), data: dir.join("data") };
 	let plugin = WindowPlugin::start(
 		&package,
-		"window.luau",
+		Sources::read(&package, "window.luau", &paths).expect("the entry reads"),
 		&paths,
 		"test",
 		stencil_thread::Wake::Noop,

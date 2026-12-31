@@ -63,6 +63,33 @@ it reports no text, the tab says the step over its chat's composer while it
 works, as with omp, or else its state. In a split tab, the block that needs you
 most speaks for the tab. Side tabs and the Rail layout show it.
 
+The button at the end of the filter groups the side tabs by session, git
+remote, directory or status, as do Settings › Appearance › **Group side
+tabs** and the palette:
+
+- **Git remote** puts every tab in a checkout of one repository together,
+  clones over HTTPS and SSH and worktrees alike. It goes by the remote named
+  `origin`, else the first one: GitHub and GitLab repositories show their mark
+  and `owner/repo`, others their whole address.
+- **Directory** goes by the directory a tab's block works in.
+- **Status** goes by what programs report (OSC 7501), most urgent first:
+  Blocked, Failed, Working, Completed, Idle, then the tabs that report
+  nothing.
+
+The same button (or Settings › Appearance › **Sort side tabs**, or the
+palette) sorts the tabs in each group: **Manual** keeps the order you give
+them, **Status** puts the most urgent first and **Name** goes by title.
+
+A tab whose status, directory, remote or title changes moves once that has
+held for a moment, and never while the pointer is over the list.
+
+A split tab goes by its most urgent block's status, and by its first block's
+directory. Tabs keep their sessions and their numbers however they are
+listed, and each remote host keeps its own groups. **Next tab** and **Previous
+tab** go through the tabs in the order shown. Grouped by session, a tab can be
+dragged to another session or out of the window; to rearrange a session's tabs
+by dragging, sort by Manual too.
+
 **Peek at tabs** ⌃⌥↓ (Ctrl+Alt+↓) and **Mission Control** ⌃⌥↑ (Ctrl+Alt+↑)
 show your tabs at a glance. On a Mac trackpad, Settings › Terminal ›
 Scrolling › Three-finger swipes does the same by swiping down.
@@ -96,9 +123,10 @@ A fifth starts a third column if every column keeps about 800px of width,
 and a sixth goes below it. Past that, or without the width, the block takes
 a row across the whole tab, or else halves the largest block. Set
 **Relayout on close** in Settings › General › Tabs and splits to
-re-arrange remaining blocks into those shapes whenever closing one leaves
-fewer than the chosen count. **Split right** and **Split down** always
-split the focused block.
+	re-arrange remaining blocks into those shapes whenever closing, parking
+	or moving one to another tab, session or window leaves fewer than the
+	chosen count. **Split right** and **Split down** always split the focused
+	block.
 
 **Move pane to tab…**, **Move pane to session…** and **Move pane to
 window…** move a block elsewhere. **Park pane** ⌃⇧↓ (Ctrl+Shift+↓) puts a

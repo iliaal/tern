@@ -8,6 +8,9 @@ keyboard there. It follows the block you work in; **Files: Pin folder /
 Follow block** keeps it on one folder, and **Files: Open folder…** picks one.
 **Files: Filter…** narrows the tree by name.
 
+Drag the pane's edge to resize it, or double-click the edge to reset it.
+Each tab remembers its own width, even when two tabs show the same folder.
+
 Rows show git's state: modified, staged, untracked and conflicted files,
 and folders holding them. A folder that is a checkout of its own (a clone
 inside the folder you browse, a submodule) shows its own changes too, even
@@ -68,6 +71,8 @@ A file block is an editor. Open one with:
 | --- | --- |
 | **Save** | ⌘S (Ctrl+S) |
 | **Save as…** | ⌥⇧⌘S (Ctrl+Alt+Shift+S) |
+| **Find** | ⌘F (Ctrl+F) |
+| **Find and replace**, or the find bar's chevron | ⌥⌘F (Ctrl+Alt+F) |
 | **Go to line…** | ⌃G (Ctrl+G) |
 | **Wrap lines** | ⌥Z (Alt+Z) |
 | **Toggle Markdown source** | ⌘E (Ctrl+E) |
