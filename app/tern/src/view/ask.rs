@@ -1638,8 +1638,10 @@ mod tests {
 		for (policy, opt_out, asks) in [
 			(ConfirmClose::Never, false, false),
 			(ConfirmClose::RunningPrograms, false, true),
+			(ConfirmClose::AnyProgram, false, true),
 			(ConfirmClose::Always, false, true),
 			(ConfirmClose::RunningPrograms, true, false),
+			(ConfirmClose::AnyProgram, true, false),
 			(ConfirmClose::Always, true, false),
 		] {
 			let (mut app, _) = attached_sleeping(policy);
@@ -1853,8 +1855,12 @@ mod tests {
 		let mut never = sleeping(ConfirmClose::Never);
 		Command::Quit.run(&mut never);
 		assert!(never.quit && never.system.dialogs().count() == 0, "Never quits at once");
-		// An idle shell quits at once unless the policy is Always.
-		for (policy, asks) in [(ConfirmClose::RunningPrograms, false), (ConfirmClose::Always, true)] {
+		// An idle shell quits at once unless the policy is AnyProgram or Always.
+		for (policy, asks) in [
+			(ConfirmClose::RunningPrograms, false),
+			(ConfirmClose::AnyProgram, true),
+			(ConfirmClose::Always, true),
+		] {
 			let mut idle = sleeping(policy);
 			let pane = idle.session.focus_id().expect("a pane");
 			idle
@@ -1866,6 +1872,18 @@ mod tests {
 			Command::Quit.run(&mut idle);
 			let open = idle.system.dialogs().count();
 			assert_eq!((idle.quit, open), (!asks, usize::from(asks)), "{policy:?}");
+		}
+		// A browser-only window quits at once under AnyProgram, while Always
+		// asks.
+		for (policy, asks) in [(ConfirmClose::AnyProgram, false), (ConfirmClose::Always, true)] {
+			let mut web = sleeping(policy);
+			let shell = web.session.focus_id().expect("a pane");
+			web.session
+				.new_browser("https://example.com/", crate::view::file::Where::Tab);
+			web.session.close_pane(shell);
+			Command::Quit.run(&mut web);
+			let open = web.system.dialogs().count();
+			assert_eq!((web.quit, open), (!asks, usize::from(asks)), "{policy:?}");
 		}
 	}
 }

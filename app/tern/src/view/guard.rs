@@ -9,7 +9,8 @@
 //! blocks it held when locked, with a toast. Otherwise
 //! [`Settings::confirm_close`](crate::settings::Settings::confirm_close)
 //! says whether a dialog ([`super::ask::close`]) asks first: never,
-//! when a program other than an idle shell is busy, or always. Closing a
+//! when a program other than an idle shell is busy, when any program is
+//! alive, or always. Closing a
 //! window while others stay open ends its programs, unless someone views
 //! them in a window elsewhere (the dialog says which), and it does not come
 //! back ([`super::windows::close`]), so a locked session refuses it too;
@@ -163,8 +164,11 @@ pub fn close_tabs(app: &mut Tern, ids: &[u64]) -> Closing {
 	if targets.is_empty() {
 		return Closing::Asking;
 	}
+	let policy = app.session.settings.confirm_close;
 	let running: Vec<String> = targets.iter().flat_map(|&t| running(app, t)).collect();
-	if asks(app.session.settings.confirm_close, running.len()) {
+	let any_program = !running.is_empty()
+		|| (policy == ConfirmClose::AnyProgram && targets.iter().any(|&t| has_program(app, t)));
+	if asks(policy, running.len(), any_program) {
 		super::ask::close(app, targets, &running);
 		return Closing::Asking;
 	}
@@ -193,7 +197,9 @@ fn confirmation(app: &Tern, target: Target, quitting: bool) -> Option<Vec<String
 		return None;
 	}
 	let running = running(app, target);
-	asks(policy, running.len()).then_some(running)
+	let any_program =
+		!running.is_empty() || (policy == ConfirmClose::AnyProgram && has_program(app, target));
+	asks(policy, running.len(), any_program).then_some(running)
 }
 
 /// Whether Quit asks about busy programs, after the unsaved databases
@@ -212,7 +218,9 @@ pub fn quit(app: &mut Tern) -> bool {
 /// asks about them.
 pub fn limit(app: &mut Tern, tab: u64, limits: Limits) {
 	let running = running(app, Target::Tab(tab));
-	if !running.is_empty() && asks(app.session.settings.confirm_close, running.len()) {
+	if !running.is_empty()
+		&& asks(app.session.settings.confirm_close, running.len(), !running.is_empty())
+	{
 		super::ask::limit(app, tab, limits, &running);
 	} else {
 		app.session.limit_tab(tab, limits);
@@ -297,11 +305,12 @@ pub fn toggle_lock(app: &mut Tern) {
 }
 
 /// Whether `policy` asks before closing something with `running` busy
-/// programs.
-const fn asks(policy: ConfirmClose, running: usize) -> bool {
+/// programs or `any_program` live program (busy or idle).
+const fn asks(policy: ConfirmClose, running: usize, any_program: bool) -> bool {
 	match policy {
 		ConfirmClose::Never => false,
 		ConfirmClose::RunningPrograms => running > 0,
+		ConfirmClose::AnyProgram => any_program,
 		ConfirmClose::Always => true,
 	}
 }
@@ -345,6 +354,15 @@ pub(super) fn running(app: &Tern, target: Target) -> Vec<String> {
 		.collect()
 }
 
+/// Whether closing `target` would end any live program (busy or idle).
+fn has_program(app: &Tern, target: Target) -> bool {
+	let s = &app.session;
+	blocks(app, target)
+		.into_iter()
+		.filter_map(|id| s.pane(id))
+		.any(|p| p.body.is_program() && p.alive())
+}
+
 /// The blocks closing `target` closes (for the window: all of them).
 pub(super) fn blocks(app: &Tern, target: Target) -> Vec<u64> {
 	let s = &app.session;
@@ -384,14 +402,16 @@ mod tests {
 		view::commands::Command,
 	};
 
+	/// A window under `policy`.
+	fn app_with(policy: ConfirmClose) -> Tern {
+		let settings =
+			Settings { shell: String::from("/bin/sh"), confirm_close: policy, ..Default::default() };
+		Tern::new(Session::new(settings, std::env::temp_dir(), true))
+	}
+
 	/// A window closing without asking ([`ConfirmClose::Never`]).
 	fn app() -> Tern {
-		let settings = Settings {
-			shell: String::from("/bin/sh"),
-			confirm_close: ConfirmClose::Never,
-			..Default::default()
-		};
-		Tern::new(Session::new(settings, std::env::temp_dir(), true))
+		app_with(ConfirmClose::Never)
 	}
 
 	#[test]
@@ -444,5 +464,74 @@ mod tests {
 		assert!(super::super::file::note_undo_pending(&app), "the note waits out its Undo");
 		super::super::windows::close(&mut app);
 		assert!(!super::super::file::note_undo_pending(&app), "the note went with the window");
+	}
+
+	#[test]
+	fn any_program_closes_a_browser_block_at_once() {
+		let mut app = app_with(ConfirmClose::AnyProgram);
+		let page = app
+			.session
+			.new_browser("https://example.com/", crate::view::file::Where::Tab);
+		assert_eq!(close(&mut app, Target::Pane(page)), Closing::Closed);
+		assert!(app.session.pane(page).is_none());
+
+		let page = app
+			.session
+			.new_browser("https://example.org/", crate::view::file::Where::Tab);
+		let tab = app.session.tabs[app.session.tab_of(page).expect("browser tab")].id;
+		assert_eq!(close_tabs(&mut app, &[tab]), Closing::Closed);
+		assert!(app.session.tab_by_id(tab).is_none());
+	}
+
+	#[test]
+	fn any_program_asks_for_an_idle_shell_and_an_idle_agent() {
+		let mut app = app_with(ConfirmClose::AnyProgram);
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		let shell = app.session.focus_id().expect("initial shell");
+		assert!(!app.session.pane(shell).expect("shell").runs_program());
+		assert_eq!(close(&mut app, Target::Pane(shell)), Closing::Asking);
+		assert!(app.session.pane(shell).is_some(), "idle shell stays until confirmed");
+		let layer = app.ui.query_all(".mdl-layer").expect("dialog selector")[0];
+		let text = app.ui.text_content(layer);
+		let shells_end = tr!("stage.ask.shells_end");
+		assert!(text.contains(&*shells_end), "expected idle detail, got {text:?}");
+		assert!(!text.contains("is running"), "idle shell must not claim to be running: {text:?}");
+
+		let mut agent_app = app_with(ConfirmClose::AnyProgram);
+		let agent = agent_app.session.focus_id().expect("initial block");
+		let pane = agent_app.session.pane_mut(agent).expect("agent pane");
+		pane.agent.command = Some(String::from("omp"));
+		pane.commands.running = Some(crate::session::Running {
+			line:    String::from("omp"),
+			started: web_time::Instant::now(),
+		});
+		assert!(!pane.runs_program(), "omp between turns is idle");
+		assert_eq!(close(&mut agent_app, Target::Pane(agent)), Closing::Asking);
+		assert!(agent_app.session.pane(agent).is_some());
+	}
+
+	#[test]
+	fn any_program_asks_for_a_tab_with_a_page_beside_a_shell() {
+		let mut app = app_with(ConfirmClose::AnyProgram);
+		let shell = app.session.focus_id().expect("initial shell");
+		let page = app
+			.session
+			.new_browser("https://example.com/", crate::view::file::Where::Beside);
+		let tab = app.session.tab().expect("shared tab").id;
+		assert_eq!(close(&mut app, Target::Tab(tab)), Closing::Asking);
+		assert!(app.session.tab_by_id(tab).is_some());
+		assert_eq!(close_tabs(&mut app, &[tab]), Closing::Asking);
+		assert_eq!(close(&mut app, Target::Pane(page)), Closing::Closed);
+		assert!(app.session.pane(page).is_none());
+		assert!(app.session.pane(shell).is_some());
+	}
+
+	#[test]
+	fn any_program_closes_an_exited_program_at_once() {
+		let mut app = app_with(ConfirmClose::AnyProgram);
+		let shell = app.session.focus_id().expect("initial shell");
+		app.session.pane_mut(shell).expect("shell").exited = Some(0);
+		assert_eq!(close(&mut app, Target::Pane(shell)), Closing::Closed);
+		assert!(app.session.pane(shell).is_none());
 	}
 }
