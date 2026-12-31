@@ -1120,6 +1120,7 @@ impl Shared {
 				wake_error,
 				instance,
 				history_lines,
+				no_process,
 			} => {
 				let mut accepted = true;
 				// Retire only what preceded this snapshot. Waiting for the
@@ -1158,6 +1159,7 @@ impl Shared {
 					wake_error,
 					instance,
 					history_lines,
+					no_process,
 				});
 			},
 			Reply::Waking { pane, instance } => {
