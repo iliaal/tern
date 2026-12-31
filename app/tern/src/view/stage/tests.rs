@@ -422,6 +422,7 @@ fn asleep_with_surface(id: &str) -> Asleep {
 		snapshot:         42,
 		mirror_gen:       1,
 		rebuilt:          false,
+		no_process:       false,
 	};
 	let p = app.session.pane_mut(pane).expect("the pane");
 	p.term = None;
@@ -1544,6 +1545,7 @@ fn resend(
 		wake_error,
 		instance: 1,
 		history_lines: 0,
+		no_process: false,
 	});
 	app.session.poll();
 }
