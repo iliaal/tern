@@ -58,7 +58,8 @@ end, including a running command, an editor or an agent mid-turn. Idle
 shells and agents between turns close without asking. `programs` asks when
 closing would end any live program, busy or not (idle shells and agents
 between turns included), while browser pages and other blocks without a
-program, as well as exited programs, close without asking. `always` asks
+program, exited programs and hibernated blocks with no shell left close
+without asking. `always` asks
 every time; `never` skips this confirmation. Invalid or missing values fail.
 
 This does not bypass locks or questions about unsaved database or notebook

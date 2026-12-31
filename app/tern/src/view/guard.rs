@@ -238,7 +238,11 @@ pub fn quit(app: &mut Tern) -> bool {
 /// and [`Settings::confirm_close`](crate::settings::Settings::confirm_close)
 /// asks about them.
 pub fn limit(app: &mut Tern, tab: u64, limits: Limits) {
-	let running = running(app, Target::Tab(tab));
+	// The restart leaves what its blocks were opened over alone.
+	let running = app
+		.session
+		.tab_by_id(tab)
+		.map_or_default(|tab| busy(app, blocks_in_tab(tab)));
 	if !running.is_empty()
 		&& asks(app.session.settings.confirm_close, running.len(), !running.is_empty())
 	{
@@ -366,10 +370,14 @@ fn locked(app: &Tern, target: Target) -> Option<u64> {
 /// `target` would end (for the last window, and one viewed elsewhere: that
 /// it would leave running).
 pub(super) fn running(app: &Tern, target: Target) -> Vec<String> {
-	let s = &app.session;
-	blocks(app, target)
+	busy(app, blocks(app, target))
+}
+
+/// The labels of the busy programs of `blocks`.
+fn busy(app: &Tern, blocks: Vec<u64>) -> Vec<String> {
+	blocks
 		.into_iter()
-		.filter_map(|id| s.pane(id))
+		.filter_map(|id| app.session.pane(id))
 		.filter(|p| p.runs_program())
 		.map(Pane::label)
 		.collect()
@@ -381,7 +389,7 @@ fn has_program(app: &Tern, target: Target) -> bool {
 	blocks(app, target)
 		.into_iter()
 		.filter_map(|id| s.pane(id))
-		.any(|p| p.body.is_program() && p.alive())
+		.any(Pane::has_process)
 }
 
 /// The blocks closing `target` closes (for the window: all of them).
@@ -395,12 +403,25 @@ pub(super) fn blocks(app: &Tern, target: Target) -> Vec<u64> {
 			.find(|t| t.root == Node::Leaf(id) && t.pips.is_empty())
 			.and_then(|t| t.terminal_glimpse)
 			.map_or_else(|| vec![id], |shell| vec![id, shell]),
-		Target::Tab(id) => s.tab_by_id(id).map_or_default(blocks_in_tab),
+		Target::Tab(id) => s.tab_by_id(id).map_or_default(|tab| {
+			let mut blocks = blocks_in_tab(tab);
+			// The parked blocks its own were opened over close with it.
+			blocks.extend(tab.root.leaves().into_iter().flat_map(|leaf| {
+				let under = |&id: &u64| s.covered(id).filter(|&under| s.parked(under));
+				std::iter::successors(Some(leaf), under).skip(1)
+			}));
+			blocks
+		}),
 		Target::Space(id) => s
 			.tabs
 			.iter()
 			.filter(|t| t.space == id)
 			.flat_map(blocks_in_tab)
+			.chain(
+				s.space_of(id)
+					.into_iter()
+					.flat_map(|space| space.park.cards()),
+			)
 			.collect(),
 		// Parked blocks too: no tab holds those.
 		Target::Window => s.panes.iter().map(|p| p.id).collect(),
@@ -529,6 +550,53 @@ mod tests {
 		assert!(!pane.runs_program(), "omp between turns is idle");
 		assert_eq!(close(&mut agent_app, Target::Pane(agent)), Closing::Asking);
 		assert!(agent_app.session.pane(agent).is_some());
+		let layer = agent_app
+			.ui
+			.query_all(".mdl-layer")
+			.expect("dialog selector")[0];
+		let text = agent_app.ui.text_content(layer);
+		assert!(text.contains(&*tr!("stage.ask.agents_end")), "the agent ends too: {text:?}");
+		assert!(!text.contains("is running"), "an idle agent is not busy: {text:?}");
+	}
+
+	#[test]
+	fn any_program_asks_for_a_sessions_parked_shell() {
+		let mut app = app_with(ConfirmClose::AnyProgram);
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		let space = app.session.space;
+		let shell = app.session.focus_id().expect("initial shell");
+		assert!(app.session.park_pane(shell));
+		assert!(app.session.tabs.is_empty());
+		assert_eq!(close(&mut app, Target::Space(space)), Closing::Asking);
+		let press = |app: &mut Tern, button: &str| {
+			let button = *app
+				.ui
+				.query_all(button)
+				.expect("selector")
+				.last()
+				.expect("button");
+			assert!(app.ui.click(button));
+			app.drain_deferred();
+		};
+		press(&mut app, ".mdl-cancel");
+		assert!(app.session.parked(shell), "Cancel keeps it");
+		assert_eq!(close(&mut app, Target::Space(space)), Closing::Asking);
+		press(&mut app, ".mdl-go");
+		assert!(app.session.pane(shell).is_none(), "Close ends it");
+	}
+
+	#[test]
+	fn any_program_asks_for_the_shell_under_a_tabs_block() {
+		let mut app = app_with(ConfirmClose::AnyProgram);
+		let shell = app.session.focus_id().expect("initial shell");
+		let page = app
+			.session
+			.new_browser("https://example.com/", crate::view::file::Where::Over(shell));
+		assert!(app.session.parked(shell));
+		let tab = app.session.tab().expect("its tab").id;
+		assert_eq!(close(&mut app, Target::Tab(tab)), Closing::Asking);
+		assert_eq!(close(&mut app, Target::Pane(page)), Closing::Closed);
+		assert_eq!(app.session.focus_id(), Some(shell), "the page alone gives its slot back");
 	}
 
 	#[test]
